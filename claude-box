@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# claude-box — run the Claude Code CLI inside an Apple `container` sandbox.
+#
+#   ./claude-box build           Build (or rebuild) the image (pulls git-config)
+#   ./claude-box                 Run `claude` on the CURRENT directory
+#   ./claude-box <dir>           Run `claude` on <dir> (both must be in ~/ai-workspace)
+#   ./claude-box [<dir>] <args>  Pass args to claude (e.g. --resume, --model …)
+#   ./claude-box [<dir>] shell   Drop into a bash shell inside the sandbox
+#   ./claude-box stop            Stop the Apple container daemon
+#
+# The target dir defaults to $PWD. If the FIRST argument is an existing
+# directory, it is used instead and dropped from the args given to claude.
+#
+# Mount vs. working dir: if the target is $HOME/ai-workspace or under it, the
+# WHOLE workspace root is mounted at ~/workspace (so sibling dirs like repos/
+# stay reachable) and claude's working dir is set to the target's subpath — this
+# is what lets a project's .claude/agents load while keeping the clones
+# available. Inside the box /workspace remains a symlink to it so existing
+# absolute paths keep working.
+#
+# $HOME/ai-workspace is BOX-ONLY: the host never runs git or project tools in
+# it. Any other target is refused.
+#
+# Auth is DECOUPLED + PERSISTENT: credentials live in $BOX_STATE_DIR on the host
+# and are bind-mounted in, so you log in once and never again. The host Keychain
+# and any Claude Code agents running outside the container are never touched.
+set -euo pipefail
+
+IMAGE="claude-box:latest"
+# Build context = this script's own dir, so the repo stays relocatable.
+SETUP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+
+# The box-only workspace root (see "Decouple the MOUNT ROOT" below).
+WS_ROOT_HOST="$HOME/ai-workspace"
+WS_ROOT="$(cd "$WS_ROOT_HOST" 2>/dev/null && pwd -P || true)"
+
+in_ws_root() {
+  [ -n "$WS_ROOT" ] && { [ "$1" = "$WS_ROOT" ] || [ "${1#"$WS_ROOT"/}" != "$1" ]; }
+}
+
+# This repo's own files (the runner, Dockerfile, settings.json) run or take
+# effect on the HOST, so they must not be writable from inside the box. Refuse
+# every subcommand, `build` and `stop` included, from a clone inside the root.
+# This check lives in the file the box could edit, so it can't stop a copy the
+# box has already changed; it stops you from ever running one it can reach.
+if in_ws_root "$SETUP_DIR"; then
+  {
+    echo "claude-box: refusing to run from $SETUP_DIR — it is inside the box-only root ($WS_ROOT_HOST)."
+    echo "claude-box: the box can edit files there, and this runner runs on the host. Use a clone"
+    echo "claude-box: outside $WS_ROOT_HOST (bring box changes over as commits: push/fetch or patches)."
+  } >&2
+  exit 1
+fi
+
+# VM sizing. Each background agent is another full Claude Code (Node) process
+# plus the tools it spawns, so parallel agent fan-out multiplies memory/CPU use.
+# At 4G a few concurrent agents can exhaust the VM's RAM (no swap → OOM kill, or
+# thrashing) which presents as a freeze. Override via env for heavier runs.
+CLAUDE_BOX_MEM="${CLAUDE_BOX_MEM:-4G}"
+CLAUDE_BOX_CPUS="${CLAUDE_BOX_CPUS:-2}"
+# The box's persistent STATE: its ~/.claude (Claude login, settings, sessions,
+# memory), in the macOS app-data dir. It is bind-mounted READ-WRITE at
+# /root/.claude, so every session can read and rewrite anything in it — keep
+# host-only secrets (like the gh-token file below) out of it.
+BOX_STATE_DIR="$HOME/Library/Application Support/claude-box"
+mkdir -p "$BOX_STATE_DIR"
+BOX_STATE_DIR="$(cd "$BOX_STATE_DIR" && pwd -P)"
+
+# Start the Apple container daemon only if it isn't already up.
+ensure_daemon() {
+  if ! container ls >/dev/null 2>&1; then
+    echo "claude-box: starting Apple container daemon…" >&2
+    container system start
+  fi
+}
+
+# Subcommands that are NOT passed to claude.
+case "${1:-}" in
+  build)
+    ensure_daemon
+    # Resolve git-config's current commit and pass it in, so the build
+    # re-downloads it when (and only when) the repo has moved; a fixed ref like
+    # "main" would be served from the layer cache forever. Override with a
+    # branch, tag or SHA. The repo is a GitHub URL without ".git": the Dockerfile
+    # appends /archive/<ref>.tar.gz to it.
+    GIT_CONFIG_REPO="${CLAUDE_BOX_GIT_CONFIG_REPO:-https://github.com/assisrafael/git-config}"
+    GIT_CONFIG_REPO="${GIT_CONFIG_REPO%.git}"
+    GIT_CONFIG_REF="${CLAUDE_BOX_GIT_CONFIG_REF:-$(git ls-remote "$GIT_CONFIG_REPO" HEAD 2>/dev/null | cut -f1)}"
+    if [ -z "$GIT_CONFIG_REF" ]; then
+      echo "claude-box: could not resolve $GIT_CONFIG_REPO; building with its default branch (may reuse a cached copy)." >&2
+      GIT_CONFIG_REF=main
+    fi
+    exec container build -t "$IMAGE" \
+      --build-arg "GIT_CONFIG_REPO=$GIT_CONFIG_REPO" \
+      --build-arg "GIT_CONFIG_REF=$GIT_CONFIG_REF" \
+      "$SETUP_DIR"
+    ;;
+  stop)  exec container system stop ;;
+esac
+
+# Target dir = current dir, unless the first arg is an existing directory.
+TARGET="$PWD"
+if [ -n "${1:-}" ] && [ -d "$1" ]; then
+  TARGET="$(cd "$1" && pwd -P)"      # resolve to an absolute host path
+  shift
+fi
+
+# Where the workspace lands INSIDE the container (~/workspace for its root
+# user). The image also symlinks /workspace -> here, so absolute /workspace/... paths
+# baked into git worktrees, agent definitions and docs keep resolving.
+CONTAINER_WS="/root/workspace"
+
+# Decouple the MOUNT ROOT from the in-container WORKING DIR.
+# The multi-repo workspace root ($HOME/ai-workspace) holds sibling dirs that may
+# reference one another, while a project's .claude/agents only load when claude
+# starts *inside* that project. So mount the WHOLE root at $CONTAINER_WS
+# (siblings stay reachable) but set -w to TARGET's subpath.
+#
+# The root is also BOX-ONLY: the host never runs git or project tooling in it.
+# The box can write anything there — .git/config (core.fsmonitor, hooksPath,
+# sshCommand, filters…), .git/hooks, Makefiles, package.json scripts — and the
+# host would execute it the next time it touched the repo. Work crosses to the
+# host only through the remote (push/fetch), i.e. as commits, never as config.
+# So a target OUTSIDE the root (typically a host clone) is refused, with no
+# override: mounting anything else (in the worst case $HOME, with ~/.ssh, shell
+# rc files and LaunchAgents) would hand the box a way to run code on the host.
+# (WS_ROOT and in_ws_root are set at the top of this script.)
+if in_ws_root "$TARGET"; then
+  MOUNT_SRC="$WS_ROOT"
+  REL="${TARGET#"$WS_ROOT"}"         # "" when TARGET == root, else "/<subpath>"
+  WORKDIR="$CONTAINER_WS$REL"
+else
+  {
+    echo "claude-box: refusing to mount $TARGET — it is outside the box-only root ($WS_ROOT_HOST)."
+    [ -z "$WS_ROOT" ] && echo "claude-box: $WS_ROOT_HOST does not exist; create it and clone the repos the box should work on there."
+    echo "claude-box: the box can plant config and hooks that the host would later run, so the"
+    echo "claude-box: box works only in its own clones; exchange work with host clones via push/fetch."
+  } >&2
+  exit 1
+fi
+
+ensure_daemon
+
+# --- Auth wiring: box-scoped credentials only; nothing is copied into the image -
+# Collected as extra `container run` flags so the shell + default paths stay DRY.
+AUTH_ARGS=()
+
+# GitHub CLI: only a token issued FOR THE BOX is passed in — never the host's
+# own `gh` session or an exported GH_TOKEN/GITHUB_TOKEN, which carry your full
+# GitHub reach. Use a fine-grained PAT scoped to the repos the box works on
+# (Contents + Pull requests read/write; no Workflows, no Administration), from:
+#   1. $CLAUDE_BOX_GH_TOKEN, else
+#   2. the file $GH_TOKEN_FILE (mode 600, outside every mount: not in the
+#      workspace root and not in $BOX_STATE_DIR, where the box could read or
+#      replace it).
+# It is handed over as `-e GH_TOKEN` WITHOUT a value — `container` copies it from
+# this process's environment — so it never appears on the command line (`ps`).
+GH_TOKEN_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-box/gh-token"
+BOX_GH_TOKEN="${CLAUDE_BOX_GH_TOKEN:-}"
+if [ -z "$BOX_GH_TOKEN" ] && [ -f "$GH_TOKEN_FILE" ]; then
+  GH_TOKEN_DIR="$(cd "$(dirname "$GH_TOKEN_FILE")" && pwd -P)"
+  if in_ws_root "$GH_TOKEN_DIR/x" \
+     || [ "$GH_TOKEN_DIR" = "$BOX_STATE_DIR" ] \
+     || [ "${GH_TOKEN_DIR#"$BOX_STATE_DIR"/}" != "$GH_TOKEN_DIR" ] \
+     || [ -n "$(find "$GH_TOKEN_FILE" \( -perm -040 -o -perm -004 \) 2>/dev/null)" ]; then
+    echo "claude-box: ignoring $GH_TOKEN_FILE — it must be mode 600 (not group/world-readable) and outside both $WS_ROOT_HOST and $BOX_STATE_DIR, which are mounted into the box." >&2
+  else
+    BOX_GH_TOKEN="$(tr -d '[:space:]' < "$GH_TOKEN_FILE")"
+  fi
+fi
+unset GH_TOKEN GITHUB_TOKEN
+if [ -n "$BOX_GH_TOKEN" ]; then
+  export GH_TOKEN="$BOX_GH_TOKEN"
+  AUTH_ARGS+=(-e GH_TOKEN)
+fi
+unset BOX_GH_TOKEN
+
+# No SSH: the host agent is NOT forwarded. Its keys reach your whole GitHub
+# account and any other host that trusts them, with no expiry, and could sign
+# "Verified" commits. Git talks to GitHub over HTTPS with the box token above
+# instead (the image makes gh git's credential helper; see Dockerfile).
+
+# Forward the opt-out for the entrypoint's start-time Claude Code refresh, so
+# `CLAUDE_BOX_SKIP_UPDATE=1 ./claude-box …` reaches the container (a fresh env,
+# not the host's). Only passed when set on the host.
+[ -n "${CLAUDE_BOX_SKIP_UPDATE:-}" ] && \
+  AUTH_ARGS+=(-e "CLAUDE_BOX_SKIP_UPDATE=$CLAUDE_BOX_SKIP_UPDATE")
+
+# Git identity: only the two strings cross into the box — the host ~/.gitconfig
+# is NOT mounted (a writable one would let the box plant config the host runs;
+# even read-only it carries macOS-only helpers). The entrypoint writes them as
+# git's SYSTEM-level default, so a repo's own user.* still wins. Signing is
+# deliberately not configured: unsigned commits mark what came from the box.
+# --includes: with --global, git skips [include] unless asked, and git-config
+# keeps the identity in ~/.gitconfig.local, which ~/.gitconfig includes.
+GIT_NAME="${CLAUDE_BOX_GIT_NAME:-$(git config --global --includes user.name 2>/dev/null || true)}"
+GIT_EMAIL="${CLAUDE_BOX_GIT_EMAIL:-$(git config --global --includes user.email 2>/dev/null || true)}"
+[ -n "$GIT_NAME" ]  && AUTH_ARGS+=(-e "CLAUDE_BOX_GIT_NAME=$GIT_NAME")
+[ -n "$GIT_EMAIL" ] && AUTH_ARGS+=(-e "CLAUDE_BOX_GIT_EMAIL=$GIT_EMAIL")
+
+if [ "${1:-}" = "shell" ]; then
+  shift
+  exec container run --rm -it \
+    -m "$CLAUDE_BOX_MEM" -c "$CLAUDE_BOX_CPUS" \
+    -v "$BOX_STATE_DIR:/root/.claude" \
+    ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
+    -v "$MOUNT_SRC:$CONTAINER_WS" -w "$WORKDIR" \
+    "$IMAGE" bash "$@"
+fi
+
+exec container run --rm -it \
+  -m "$CLAUDE_BOX_MEM" -c "$CLAUDE_BOX_CPUS" \
+  -v "$BOX_STATE_DIR:/root/.claude" \
+  ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
+  -v "$MOUNT_SRC:$CONTAINER_WS" -w "$WORKDIR" \
+  "$IMAGE" "$@"
