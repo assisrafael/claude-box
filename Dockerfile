@@ -106,6 +106,12 @@ ENV CLAUDE_CONFIG_DIR=/root/.claude
 # the box should enforce — anything listed here can no longer be changed from
 # inside a session (shift+tab still switches mode for the session at hand).
 COPY settings.json /etc/claude-code/managed-settings.json
+# Host-side additions land beside it at run time: the runner mounts
+# ~/.config/claude-box/policy.d READ-ONLY at /etc/claude-code/managed-settings.d
+# (drop-in policy files) and ~/.config/claude-box/claude at /etc/claude-code/.claude
+# (managed rules, skills, agents, commands). Claude Code treats the base
+# policy's allowManaged*Only switches as restrictive: a drop-in can add rules and
+# servers, but is not meant to switch those off (see README to check).
 
 # Entrypoint refreshes Claude Code to the latest release when a container START
 # actually launches `claude` (the build only pins a baseline), then execs the

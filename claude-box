@@ -175,6 +175,39 @@ if [ -n "$BOX_GH_TOKEN" ]; then
 fi
 unset BOX_GH_TOKEN
 
+# --- Host-side customization: READ-ONLY, in Claude Code's managed location ----
+# The box's own ~/.claude is writable from inside, so the policy ignores
+# permission rules and MCP servers there (see settings.json). Customizations
+# you want to keep come from two folders next to the gh-token file instead,
+# mounted read-only where Claude Code reads MANAGED (policy) config:
+#   policy.d/ → /etc/claude-code/managed-settings.d   drop-in policy files:
+#               permissions.allow rules, allowedMcpServers entries, …
+#   claude/   → /etc/claude-code/.claude              rules/*.md (like CLAUDE.md),
+#               skills/, agents/, commands/
+# Only the two subfolders are mounted, never their parent: it holds the token.
+# The entrypoint refuses to start unless both arrive read-only.
+HOST_CUSTOM_DIR="$(dirname "$GH_TOKEN_FILE")"
+mkdir -p "$HOST_CUSTOM_DIR"
+HOST_CUSTOM_DIR="$(cd "$HOST_CUSTOM_DIR" && pwd -P)"
+RO_ARGS=()
+for pair in "policy.d:/etc/claude-code/managed-settings.d" "claude:/etc/claude-code/.claude"; do
+  src="$HOST_CUSTOM_DIR/${pair%%:*}"
+  dst="${pair#*:}"
+  mkdir -p "$src"
+  src="$(cd "$src" && pwd -P)"       # follow symlinks before checking where it is
+  # Refuse a folder the box can already write (the workspace root or the state
+  # dir), one that is or contains the token folder, or a path with a comma
+  # (it would split the --mount option list).
+  if in_ws_root "$src" \
+     || [ "$src" = "$BOX_STATE_DIR" ] || [ "${src#"$BOX_STATE_DIR"/}" != "$src" ] \
+     || [ "$src" = "$HOST_CUSTOM_DIR" ] || [ "${HOST_CUSTOM_DIR#"$src"/}" != "$HOST_CUSTOM_DIR" ] \
+     || [ "${src#*,}" != "$src" ]; then
+    echo "claude-box: refusing to mount $src at $dst — it must be its own folder, outside $WS_ROOT_HOST and $BOX_STATE_DIR, not containing $HOST_CUSTOM_DIR, and without commas in its path." >&2
+    exit 1
+  fi
+  RO_ARGS+=(--mount "type=bind,source=$src,target=$dst,readonly")
+done
+
 # No SSH: the host agent is NOT forwarded. Its keys reach your whole GitHub
 # account and any other host that trusts them, with no expiry, and could sign
 # "Verified" commits. Git talks to GitHub over HTTPS with the box token above
@@ -203,6 +236,7 @@ if [ "${1:-}" = "shell" ]; then
   exec container run --rm -it \
     -m "$CLAUDE_BOX_MEM" -c "$CLAUDE_BOX_CPUS" \
     -v "$BOX_STATE_DIR:/root/.claude" \
+    "${RO_ARGS[@]}" \
     ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
     -v "$MOUNT_SRC:$CONTAINER_WS" -w "$WORKDIR" \
     "$IMAGE" bash "$@"
@@ -211,6 +245,7 @@ fi
 exec container run --rm -it \
   -m "$CLAUDE_BOX_MEM" -c "$CLAUDE_BOX_CPUS" \
   -v "$BOX_STATE_DIR:/root/.claude" \
+  "${RO_ARGS[@]}" \
   ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
   -v "$MOUNT_SRC:$CONTAINER_WS" -w "$WORKDIR" \
   "$IMAGE" "$@"

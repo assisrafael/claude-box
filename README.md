@@ -129,16 +129,20 @@ into the image at build time, so **edits take effect on the next
   to `/root/.claude/settings.json` (persisted on the host) or to a clone's
   `.claude/settings.local.json`, and auto mode would run matching commands in
   every later session without its check. The cost: "don't ask again" answers
-  no longer stick; add a rule you want to keep here.
+  no longer stick; put a rule you want to keep in
+  [`policy.d`](#host-side-customization-read-only).
 - **`allowManagedMcpServersOnly` + `allowedMcpServers`** — only MCP servers on
   this list connect. A server a session adds to `/root/.claude/.claude.json`, a
   repo's `.mcp.json` or plugin config won't run, the same persistence route as
   hooks. The two entries are the URLs claude.ai connectors use (your account's
   connectors are configured at claude.ai, which the box can't write to). To use
-  a local MCP server in the box, add an entry for it here.
+  a local MCP server in the box, add an entry for it in
+  [`policy.d`](#host-side-customization-read-only).
 
 Memory files and `CLAUDE.md` under `/root/.claude` can't be locked this way;
-they are instructions, not code, but still worth a glance now and then.
+they are instructions, not code, but still worth a glance now and then. For
+instructions the box must not be able to change, use the read-only `claude/`
+folder below instead.
 
 The file is copied to `/etc/claude-code/managed-settings.json` rather than into
 `$CLAUDE_CONFIG_DIR`, for two reasons: `/root/.claude` is bind-mounted from the
@@ -153,6 +157,41 @@ by hand after `./claude-box shell`.
 > single source of truth, but also means anything you add here can no longer be
 > changed from inside a session. Keep it to what the box should enforce.
 > (shift+tab still switches mode for the session at hand.)
+
+### Host-side customization (read-only)
+
+To add to the policy without rebuilding, use two folders next to the gh-token
+file. The runner creates them and mounts them **read-only** into Claude Code's
+managed location, so a session can use them but not change them:
+
+| Host folder                     | In the box                            | Put here |
+|---------------------------------|---------------------------------------|----------|
+| `~/.config/claude-box/policy.d` | `/etc/claude-code/managed-settings.d` | `*.json` drop-in policy files: `permissions.allow` rules, `allowedMcpServers` entries, other settings |
+| `~/.config/claude-box/claude`   | `/etc/claude-code/.claude`            | `rules/*.md` (instructions, like `CLAUDE.md`), `skills/`, `agents/`, `commands/` |
+
+For example, `~/.config/claude-box/policy.d/10-mine.json`:
+
+```json
+{
+  "permissions": { "allow": ["Bash(pnpm test:*)"] },
+  "allowedMcpServers": [{ "serverName": "my-local-server" }]
+}
+```
+
+- **Takes effect on the next start**; no rebuild. Drop-ins load after the base
+  policy. Claude Code treats `allowManaged*Only` as restrictive switches, so a
+  drop-in can add rules and servers but is not meant to switch the lock-down
+  off. Check the base still holds after adding one: `claude mcp list` in the box
+  should still block a server that isn't on the list.
+- **Only the two subfolders** are mounted, never `~/.config/claude-box` itself,
+  which holds the token. The runner refuses a folder that resolves into
+  `~/ai-workspace` or the state dir, or that is or contains the token folder.
+- **Read-only is enforced twice:** the mount is `readonly`, and the box's root
+  has no `CAP_SYS_ADMIN`, so it can't remount it writable. The entrypoint
+  refuses to start if either folder arrives writable or missing, so start the
+  box with `./claude-box`, not a hand-typed `container run`.
+- Anything here applies to **every** session in the box, as policy does: keep
+  allow rules narrow.
 
 ## Keeping Claude Code updated
 

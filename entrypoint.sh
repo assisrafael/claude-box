@@ -22,6 +22,22 @@ elif [ "${1#-}" != "$1" ]; then
   set -- claude "$@"
 fi
 
+# The runner mounts the host's customization folders over Claude Code's managed
+# location READ-ONLY (see its "Host-side customization" note). If one is missing
+# or writable — an older runner, a hand-typed `container run`, or a runtime that
+# ignored `readonly` — a session could write managed config, so stop here.
+# /proc/mounts lists the latest mount on a path last; fields are space-separated.
+for d in /etc/claude-code/managed-settings.d /etc/claude-code/.claude; do
+  opts="$(awk -v d="$d" '$2 == d { o = $4 } END { print o }' /proc/mounts)"
+  case ",$opts," in
+    *,ro,*) ;;
+    *)
+      echo "claude-box: $d is not a read-only mount (${opts:-not mounted}); refusing to start. Launch the box with ./claude-box." >&2
+      exit 1
+      ;;
+  esac
+done
+
 # Git identity forwarded by the runner (see its "Git identity" note). Written
 # at SYSTEM level — /etc/gitconfig on the ephemeral container fs — so a repo's
 # own user.name/user.email still overrides it. Non-fatal, like the refresh.
