@@ -102,7 +102,13 @@ into the image at build time, so **edits take effect on the next
     "defaultMode": "auto",
     "disableBypassPermissionsMode": "disable"
   },
-  "allowManagedHooksOnly": true
+  "allowManagedHooksOnly": true,
+  "allowManagedPermissionRulesOnly": true,
+  "allowManagedMcpServersOnly": true,
+  "allowedMcpServers": [
+    { "serverUrl": "https://api.anthropic.com/v1/pages/mcp" },
+    { "serverUrl": "https://mcp-proxy.anthropic.com/v1/mcp/*" }
+  ]
 }
 ```
 
@@ -116,6 +122,20 @@ into the image at build time, so **edits take effect on the next
   runs. The policy file itself lives in the image, which resets on every start,
   so even though the agent is root, an edit to it doesn't survive. If you want a
   hook in the box, add it here.
+- **`allowManagedPermissionRulesOnly`** — allow, ask and deny rules in user
+  settings, project/local `.claude/settings*.json`, `--settings` and
+  `--allowedTools`, and the `allowed-tools` of non-managed skills and commands,
+  are ignored. Without it, a session could write an allow rule like `Bash(*)`
+  to `/root/.claude/settings.json` (persisted on the host) or to a clone's
+  `.claude/settings.local.json`, and auto mode would run matching commands in
+  every later session without its check. The cost: "don't ask again" answers
+  no longer stick; add a rule you want to keep here.
+- **`allowManagedMcpServersOnly` + `allowedMcpServers`** — only MCP servers on
+  this list connect. A server a session adds to `/root/.claude/.claude.json`, a
+  repo's `.mcp.json` or plugin config won't run, the same persistence route as
+  hooks. The two entries are the URLs claude.ai connectors use (your account's
+  connectors are configured at claude.ai, which the box can't write to). To use
+  a local MCP server in the box, add an entry for it here.
 
 Memory files and `CLAUDE.md` under `/root/.claude` can't be locked this way;
 they are instructions, not code, but still worth a glance now and then.
