@@ -59,6 +59,25 @@ The runner enforces it:
   root**, or with the config dir inside it. This check lives in a file the box
   could edit, so it only keeps you from running a clone the box can reach.
 
+## Sub-workspaces
+
+To isolate a group of repos, give them their own workspace root: a profile with
+`workspace` set to a subfolder, e.g. `~/ai-workspace/sample-workspace`. Running
+`./claude-box ~/ai-workspace/sample-workspace/sample-working-dir` then mounts
+only `sample-workspace/` at `~/workspace` and starts in `sample-working-dir`;
+siblings of `sample-workspace` stay invisible, and it gets its own
+`.pnpm-store`. Answer the workspace question in `init` (the folder then defaults
+to the workspace, so one profile covers everything under it), or write it by hand:
+
+```json
+{ "path": "~/ai-workspace/sample-workspace", "workspace": "~/ai-workspace/sample-workspace" }
+```
+
+Workspace-wide instructions: a `CLAUDE.md` in the workspace root is loaded
+(Claude Code reads it from every parent of the working dir). The box can edit
+that file. For instructions it must not change, or for per-workspace skills,
+agents and rules, use the profile's read-only folder (see below).
+
 ## Configuration
 
 Config lives on the host in `${XDG_CONFIG_HOME:-~/.config}/claude-box/`, which
@@ -67,7 +86,8 @@ the box can't reach, so a session can't loosen its own settings.
 ```
 defaults.json          seeded from defaults.example.json on first run
 folders/<name>.json    per-folder overrides, deep-merged over the defaults
-policy.d/  claude/     read-only customization (below)
+folders/<name>.d/      this profile's own policy.d/ and claude/ (below)
+policy.d/  claude/     read-only customization for every profile (below)
 gh-token               optional box GitHub token (below)
 ```
 
@@ -75,8 +95,8 @@ gh-token               optional box GitHub token (below)
 the target dir, or the one named by `CLAUDE_BOX_PROFILE=<name>`. The runner
 prints `claude-box: profile <name>.json` when one applies.
 
-**First run in a folder:** with no match, the runner asks for name, folder,
-model, effort, entrypoint and security preset, and saves `folders/<name>.json`.
+**First run in a folder:** with no match, the runner asks for name, workspace
+root, folder, model, effort, entrypoint and security preset, and saves `folders/<name>.json`.
 Press Enter for the defaults. `./claude-box init [dir]` runs it on demand. It is
 skipped without a terminal, outside the workspace root, or when
 `CLAUDE_BOX_PROFILE` or `CLAUDE_BOX_NO_INIT=1` is set. A file holding only
@@ -148,15 +168,20 @@ Example `policy.d/60-mine.json`:
 }
 ```
 
+- **Per profile:** the same `policy.d/` and `claude/` folders may also live in
+  `folders/<name>.d/`, next to `folders/<name>.json`. They are layered over the
+  global ones (the profile wins on the same file name), so one sub-workspace can
+  have its own rules, skills, agents and allow rules.
+- The folders are copied into a temporary directory that is mounted read-only,
+  so the box sees only the merged result.
 - Takes effect on the next start; no rebuild.
 - Claude Code merges the folder **alphabetically, later wins**, and the base
   policy is `50-claude-box.json`. Name drop-ins `60-` or higher to be able to
   override it; that name itself is reserved.
 - Drop-ins add rules and servers. They aren't meant to switch the lock-down off;
   check with `claude mcp list` that an unlisted server is still blocked.
-- Only these two subfolders are mounted, never the config dir (it holds the
-  token). A folder inside the workspace or state dir, or one that contains the
-  config dir, is refused.
+- The config dir itself is never exposed (it holds the token). A folder inside
+  the workspace or state dir, or one that contains the config dir, is refused.
 - They apply to **every** session, so keep allow rules narrow.
 
 ## Auth
