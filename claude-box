@@ -7,6 +7,7 @@
 #   ./claude-box [<dir>] <args>  Pass args to claude (e.g. --resume, --model …)
 #   ./claude-box [<dir>] shell   Drop into a bash shell inside the sandbox
 #   ./claude-box stop            Stop the Apple container daemon
+#   ./claude-box init [<dir>]    Create/replace the per-folder config by interview
 #
 # The target dir defaults to $PWD. If the FIRST argument is an existing
 # directory, it is used instead and dropped from the args given to claude.
@@ -56,6 +57,55 @@ CONFIG="$(jq -e 'if type == "object" then . else error("not an object") end' "$C
 
 # cfg <key> → the value as a string, "" when unset or null.
 cfg() { jq -r --arg k "$1" '.[$k] // empty' <<<"$CONFIG"; }
+
+# ask <prompt> <default> → reads one line from the terminal into $REPLY_VAL.
+ask() {
+  local ans
+  read -r -p "$1${2:+ [$2]}: " ans || { echo >&2; exit 1; }
+  REPLY_VAL="${ans:-$2}"
+}
+
+# init_profile <target> → interview the user and write folders/<name>.json.
+# Sets PROFILE_FILE. Asks only per-folder basics; policy comes from defaults.json
+# unless you type "unrestricted"; workspace/workdir/user are edited by hand.
+init_profile() {
+  local target="$1" name path model effort entry sec ans
+  name="$(basename "$target" | tr -c 'A-Za-z0-9._\n-' '-')"
+  echo "claude-box: configuring $target (Enter accepts the [default])" >&2
+  while :; do
+    ask "profile name" "$name"; name="$REPLY_VAL"
+    case "$name" in ""|.*|*[!A-Za-z0-9._-]*) echo "  use letters, digits, . _ - (not leading .)" >&2; continue ;; esac
+    if [ -e "$CFG_DIR/folders/$name.json" ]; then
+      ask "  $name.json exists; overwrite? (y/N)" "n"
+      case "$REPLY_VAL" in y|Y|yes) ;; *) continue ;; esac
+    fi
+    break
+  done
+  ask "folder this applies to (and below)" "$target"; path="$REPLY_VAL"
+  ask "model (blank = Claude Code's default)" ""; model="$REPLY_VAL"
+  ask "effort (blank = default; low|medium|high|xhigh|max)" ""; effort="$REPLY_VAL"
+  ask "entrypoint: claude or bash" "claude"; entry="$REPLY_VAL"
+  ask "security: default (policy from defaults.json) or unrestricted" "default"; sec="$REPLY_VAL"
+  case "$model$effort" in *[!A-Za-z0-9._:\[\]-]*) echo "claude-box: model/effort may only use letters, digits and . _ : [ ] -" >&2; exit 1 ;; esac
+  case "$entry" in ""|*[!A-Za-z0-9._/-]*) echo "claude-box: entrypoint must be a single command name." >&2; exit 1 ;; esac
+  case "$sec" in
+    default) ;;
+    unrestricted)
+      ask "  this runs the box with NO policy. Type 'unrestricted' again to confirm" ""
+      [ "$REPLY_VAL" = unrestricted ] || { echo "claude-box: not confirmed; aborting." >&2; exit 1; } ;;
+    *) echo "claude-box: security must be 'default' or 'unrestricted'." >&2; exit 1 ;;
+  esac
+  PROFILE_FILE="$CFG_DIR/folders/$name.json"
+  jq -n --arg path "$path" --arg model "$model" --arg effort "$effort" \
+        --arg entry "$entry" --arg sec "$sec" '
+    {path: $path}
+    + (if $model  != "" then {model: $model}   else {} end)
+    + (if $effort != "" then {effort: $effort} else {} end)
+    + (if $entry  != "claude" then {entrypoint: [$entry]} else {} end)
+    + (if $sec == "unrestricted" then {security: {unrestricted: true}} else {} end)
+  ' > "$PROFILE_FILE"
+  echo "claude-box: wrote $PROFILE_FILE" >&2
+}
 
 # The box-only workspace root (see "Decouple the MOUNT ROOT" below), from config.
 WS_ROOT_HOST="" WS_ROOT=""
@@ -138,6 +188,10 @@ case "${1:-}" in
   stop)  exec container system stop ;;
 esac
 
+# `init [dir]` runs the per-folder interview instead of starting the box.
+INIT_ONLY=""
+if [ "${1:-}" = init ]; then INIT_ONLY=1; shift; fi
+
 # Target dir = current dir, unless the first arg is an existing directory.
 TARGET="$PWD"
 EXPLICIT_DIR=""
@@ -165,6 +219,19 @@ else
     fi
   done
 fi
+# No profile matched: interview the user (TTY only, once; the answer is saved).
+# `init` always interviews. Only targets inside the workspace root qualify.
+if [ -n "$INIT_ONLY" ] || { [ -z "$PROFILE_FILE" ] && [ -z "${CLAUDE_BOX_PROFILE:-}" ] \
+     && [ -z "${CLAUDE_BOX_NO_INIT:-}" ] && [ -t 0 ] && [ -t 1 ]; }; then
+  if in_ws_root "$TARGET"; then
+    init_profile "$TARGET"
+  elif [ -n "$INIT_ONLY" ]; then
+    echo "claude-box: $TARGET is outside the box-only root ($WS_ROOT_HOST); nothing to configure." >&2
+    exit 1
+  fi
+fi
+[ -z "$INIT_ONLY" ] || exit 0
+
 if [ -n "$PROFILE_FILE" ]; then
   CONFIG="$(jq -s '.[0] * .[1]' <(printf '%s' "$CONFIG") "$PROFILE_FILE")" \
     || { echo "claude-box: $PROFILE_FILE is not valid JSON." >&2; exit 1; }
@@ -219,7 +286,7 @@ fi
 POLICY_TMP="$(mktemp -d)"
 POLICY_TMP="$(cd "$POLICY_TMP" && pwd -P)"
 trap 'rm -rf "$POLICY_TMP"' EXIT
-jq '.security | del(.unrestricted)' <<<"$CONFIG" > "$POLICY_TMP/50-claude-box.json"
+jq '.security | if .unrestricted == true then {} else del(.unrestricted) end' <<<"$CONFIG" > "$POLICY_TMP/50-claude-box.json"
 
 # Where the workspace lands INSIDE the container (~/workspace for its root
 # user). The image also symlinks /workspace -> here, so absolute /workspace/... paths
