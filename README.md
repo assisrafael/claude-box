@@ -17,8 +17,9 @@ reusing your existing host credentials.
   [Keeping Claude Code updated](#keeping-claude-code-updated)).
 - **`update-claude.sh`** — the refresh itself, installed as `claude-box-update`
   inside the image so you can also run it by hand from a shell.
-- **`settings.json`** — Claude Code settings baked into the image at build time
-  (see [Baked-in settings](#baked-in-settings-settingsjson)).
+- **`defaults.example.json`** — template for the host-side config; copied to
+  `~/.config/claude-box/defaults.json` on first run (see
+  [Configuration](#configuration-and-policy)).
 - **`registries.npmrc.example`** — template for your private `@scope` mappings
   (see [Private registry auth](#private-registry-auth-github-packages)).
 - **`claude-box`** — the runner script. Starts the Apple `container` daemon if
@@ -84,24 +85,45 @@ runs, and in the worst case (`~`) hand it `~/.ssh`, shell rc files and
 LaunchAgents. To work on a repo in the box, clone it into `~/ai-workspace`.
 
 Keep **this repo** (claude-box) outside `~/ai-workspace` too: the runner runs on
-the host, and `Dockerfile`/`settings.json` shape the next image. The runner
+the host, and `Dockerfile` shapes the next image. The runner
 **refuses to run** (including `build` and `stop`) if it finds itself inside the
 root. That check lives in the very file the box could edit, so it can't stop a
 copy the box already changed. What it does is make sure you never get into the
 habit of running a clone the box can reach.
 
-## Baked-in settings (`settings.json`)
+## Configuration and policy
 
-`settings.json` in this repo is the Claude Code config for the box. It is copied
-into the image at build time, so **edits take effect on the next
-`./claude-box build`** — nothing to configure on the host.
+All settings live on the host in `~/.config/claude-box/`, which the box cannot
+reach, so a session can't loosen its own settings. The image carries no policy.
+
+```
+~/.config/claude-box/
+  defaults.json          seeded from defaults.example.json on first run
+  folders/<name>.json    per-folder overrides, deep-merged over the defaults
+```
+
+A folder file applies when its `"path"` is a prefix of the target dir (longest
+wins), or when you set `CLAUDE_BOX_PROFILE=<name>`. Keys:
+
+| Key | Meaning |
+|-----|---------|
+| `model`, `effort` | passed as `--model` / `--effort` to `claude` unless given on the command line |
+| `workspace` | host dir mounted at `~/workspace` (default `~/ai-workspace`); same box-only rules as before |
+| `workdir` | start dir, relative to the workspace, used when no dir argument is given |
+| `user` | only `"root"` is supported so far |
+| `entrypoint` | argv to run, default `["claude"]`; a non-flag first CLI arg replaces it (`bash`, `shell`), other args are appended |
+| `security` | the managed (policy) settings, below. **Required**: no block, no start. `{"unrestricted": true}` opts out |
+
+On every start the runner writes `security` to a fresh temp dir as
+`managed-settings.d/50-claude-box.json`, merges in `policy.d/*.json`, and mounts
+the result **read-only** at `/etc/claude-code/managed-settings.d`. The
+entrypoint refuses to start unless that folder is read-only and non-empty.
+
+The default `security` block (from `defaults.example.json`):
 
 ```json
 {
-  "permissions": {
-    "defaultMode": "auto",
-    "disableBypassPermissionsMode": "disable"
-  },
+  "permissions": { "defaultMode": "auto", "disableBypassPermissionsMode": "disable" },
   "allowManagedHooksOnly": true,
   "allowManagedPermissionRulesOnly": true,
   "allowManagedMcpServersOnly": true,
@@ -119,9 +141,8 @@ into the image at build time, so **edits take effect on the next
   user settings, project `.claude/settings*.json` and plugins are ignored. This
   closes the main way to persist across sessions: `/root/.claude` is writable
   from inside the box, so a session could plant a hook that every later session
-  runs. The policy file itself lives in the image, which resets on every start,
-  so even though the agent is root, an edit to it doesn't survive. If you want a
-  hook in the box, add it here.
+  runs. The policy is a read-only mount, so even though the agent is root, it
+  can't edit it. If you want a hook in the box, add it to `security`.
 - **`allowManagedPermissionRulesOnly`** — allow, ask and deny rules in user
   settings, project/local `.claude/settings*.json`, `--settings` and
   `--allowedTools`, and the `allowed-tools` of non-managed skills and commands,
@@ -144,23 +165,21 @@ they are instructions, not code, but still worth a glance now and then. For
 instructions the box must not be able to change, use the read-only `claude/`
 folder below instead.
 
-The file is copied to `/etc/claude-code/managed-settings.json` rather than into
+The policy lives at `/etc/claude-code/managed-settings.d` rather than in
 `$CLAUDE_CONFIG_DIR`, for two reasons: `/root/.claude` is bind-mounted from the
-host, so an image-baked file there is shadowed at run time; and Claude Code
-honours `defaultMode: "auto"` only from **policy**, **user**, or `--settings`
-sources — project/local settings are ignored as repo-controllable. The policy
-path sits outside every mount, so it applies however `claude` starts, including
-by hand after `./claude-box shell`.
+host, so a file there is shadowed or writable; and Claude Code honours
+`defaultMode: "auto"` only from **policy**, **user**, or `--settings` sources.
+The policy path sits outside every writable mount, so it applies however
+`claude` starts, including by hand after `./claude-box shell`.
 
-> Because it is the policy layer, it wins over the host-side user config in
-> `~/Library/Application Support/claude-box` — which is what makes this repo the
-> single source of truth, but also means anything you add here can no longer be
-> changed from inside a session. Keep it to what the box should enforce.
-> (shift+tab still switches mode for the session at hand.)
+> It is the policy layer, so it wins over the user config in
+> `~/Library/Application Support/claude-box`: anything in `security` can't be
+> changed from inside a session. (shift+tab still switches mode for the session
+> at hand.)
 
 ### Host-side customization (read-only)
 
-To add to the policy without rebuilding, use two folders next to the gh-token
+To add to the policy for every box, use two folders next to the gh-token
 file. The runner creates them and mounts them **read-only** into Claude Code's
 managed location, so a session can use them but not change them:
 
