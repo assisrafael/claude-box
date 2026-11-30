@@ -90,28 +90,15 @@ RUN printf '%s\n' \
 # persists the login across container restarts (decoupled from the host).
 ENV CLAUDE_CONFIG_DIR=/root/.claude
 
-# --- Baked-in Claude Code settings (starts every session in AUTO mode) --------
-# `settings.json` in this repo is the single source of truth for how Claude Code
-# behaves in the box; it is copied in at BUILD time, so edits need a rebuild.
-#
-# It lands on the POLICY path, not $CLAUDE_CONFIG_DIR, for two reasons:
-#   * /root/.claude is bind-mounted from the host, so a settings file baked in
-#     there would be shadowed at run time — the image cannot seed it.
-#   * Claude Code accepts `defaultMode: "auto"` ONLY from policy, user, or
-#     --settings sources; project/local settings are ignored as repo-controllable.
-# The policy path lives outside every mount, so it applies to `claude` however
-# it starts: the default CMD, runner args, or typed after `./claude-box shell`.
-#
-# Policy settings OVERRIDE the host-side user config, so keep this file to what
-# the box should enforce — anything listed here can no longer be changed from
-# inside a session (shift+tab still switches mode for the session at hand).
-COPY settings.json /etc/claude-code/managed-settings.json
-# Host-side additions land beside it at run time: the runner mounts
-# ~/.config/claude-box/policy.d READ-ONLY at /etc/claude-code/managed-settings.d
-# (drop-in policy files) and ~/.config/claude-box/claude at /etc/claude-code/.claude
-# (managed rules, skills, agents, commands). Claude Code treats the base
-# policy's allowManaged*Only switches as restrictive: a drop-in can add rules and
-# servers, but is not meant to switch those off (see README to check).
+# --- No baked-in policy -------------------------------------------------------
+# The image carries NO Claude Code policy. The runner generates it per run from
+# the host-side config (~/.config/claude-box/defaults.json + folders/<name>.json,
+# its `security` block) and mounts it READ-ONLY at
+# /etc/claude-code/managed-settings.d, where Claude Code reads policy. That path
+# is outside every writable mount, so it applies to `claude` however it starts.
+# The entrypoint refuses to start unless that folder is read-only and non-empty.
+# Rules/skills/agents from ~/.config/claude-box/claude arrive the same way at
+# /etc/claude-code/.claude.
 
 # Entrypoint refreshes Claude Code to the latest release when a container START
 # actually launches `claude` (the build only pins a baseline), then execs the

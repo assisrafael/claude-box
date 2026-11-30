@@ -30,27 +30,67 @@ IMAGE="claude-box:latest"
 # Build context = this script's own dir, so the repo stays relocatable.
 SETUP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
-# The box-only workspace root (see "Decouple the MOUNT ROOT" below).
-WS_ROOT_HOST="$HOME/ai-workspace"
-WS_ROOT="$(cd "$WS_ROOT_HOST" 2>/dev/null && pwd -P || true)"
+# --- Host-side config ---------------------------------------------------------
+# Everything configurable lives in $CFG_DIR, on the host, outside every mount the
+# box can write — so a session can never loosen its own settings:
+#   defaults.json          seeded from defaults.example.json on first run
+#   folders/<name>.json    per-folder overrides, deep-merged over the defaults;
+#                          matched by its "path" (longest prefix of the target
+#                          dir wins) or picked with CLAUDE_BOX_PROFILE=<name>
+# Keys: model, effort, workspace, workdir, user, entrypoint, security.
+CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-box"
+command -v jq >/dev/null || { echo "claude-box: jq is required." >&2; exit 1; }
+mkdir -p "$CFG_DIR/folders"
+[ -f "$CFG_DIR/defaults.json" ] || cp "$SETUP_DIR/defaults.example.json" "$CFG_DIR/defaults.json"
+
+expand_tilde() {
+  case "$1" in
+    "~")   printf '%s\n' "$HOME" ;;
+    "~/"*) printf '%s\n' "$HOME/${1#\~/}" ;;
+    *)     printf '%s\n' "$1" ;;
+  esac
+}
+
+CONFIG="$(jq -e 'if type == "object" then . else error("not an object") end' "$CFG_DIR/defaults.json")" \
+  || { echo "claude-box: $CFG_DIR/defaults.json is not a valid JSON object." >&2; exit 1; }
+
+# cfg <key> → the value as a string, "" when unset or null.
+cfg() { jq -r --arg k "$1" '.[$k] // empty' <<<"$CONFIG"; }
+
+# The box-only workspace root (see "Decouple the MOUNT ROOT" below), from config.
+WS_ROOT_HOST="" WS_ROOT=""
+set_workspace() {
+  WS_ROOT_HOST="$(expand_tilde "$(jq -r '.workspace // "~/ai-workspace"' <<<"$CONFIG")")"
+  WS_ROOT="$(cd "$WS_ROOT_HOST" 2>/dev/null && pwd -P || true)"
+}
 
 in_ws_root() {
   [ -n "$WS_ROOT" ] && { [ "$1" = "$WS_ROOT" ] || [ "${1#"$WS_ROOT"/}" != "$1" ]; }
 }
 
-# This repo's own files (the runner, Dockerfile, settings.json) run or take
+# This repo's own files (the runner, Dockerfile, defaults) run or take
 # effect on the HOST, so they must not be writable from inside the box. Refuse
 # every subcommand, `build` and `stop` included, from a clone inside the root.
 # This check lives in the file the box could edit, so it can't stop a copy the
 # box has already changed; it stops you from ever running one it can reach.
-if in_ws_root "$SETUP_DIR"; then
-  {
-    echo "claude-box: refusing to run from $SETUP_DIR — it is inside the box-only root ($WS_ROOT_HOST)."
-    echo "claude-box: the box can edit files there, and this runner runs on the host. Use a clone"
-    echo "claude-box: outside $WS_ROOT_HOST (bring box changes over as commits: push/fetch or patches)."
-  } >&2
-  exit 1
-fi
+# The config dir is held to the same rule: it must not be inside the root.
+check_host_files() {
+  if in_ws_root "$SETUP_DIR"; then
+    {
+      echo "claude-box: refusing to run from $SETUP_DIR — it is inside the box-only root ($WS_ROOT_HOST)."
+      echo "claude-box: the box can edit files there, and this runner runs on the host. Use a clone"
+      echo "claude-box: outside $WS_ROOT_HOST (bring box changes over as commits: push/fetch or patches)."
+    } >&2
+    exit 1
+  fi
+  local cfg_real; cfg_real="$(cd "$CFG_DIR" && pwd -P)"
+  if in_ws_root "$cfg_real/x"; then
+    echo "claude-box: refusing to use config in $cfg_real — it is inside the box-only root ($WS_ROOT_HOST)." >&2
+    exit 1
+  fi
+}
+set_workspace
+check_host_files
 
 # VM sizing. Each background agent is another full Claude Code (Node) process
 # plus the tools it spawns, so parallel agent fan-out multiplies memory/CPU use.
@@ -100,10 +140,86 @@ esac
 
 # Target dir = current dir, unless the first arg is an existing directory.
 TARGET="$PWD"
+EXPLICIT_DIR=""
 if [ -n "${1:-}" ] && [ -d "$1" ]; then
   TARGET="$(cd "$1" && pwd -P)"      # resolve to an absolute host path
+  EXPLICIT_DIR=1
   shift
 fi
+
+# Pick the folder config: CLAUDE_BOX_PROFILE=<name>, else the folders/*.json
+# whose "path" is the longest prefix of the target.
+PROFILE_FILE=""
+if [ -n "${CLAUDE_BOX_PROFILE:-}" ]; then
+  PROFILE_FILE="$CFG_DIR/folders/$CLAUDE_BOX_PROFILE.json"
+  [ -f "$PROFILE_FILE" ] || { echo "claude-box: no profile $PROFILE_FILE." >&2; exit 1; }
+else
+  best=-1
+  for f in "$CFG_DIR"/folders/*.json; do
+    [ -f "$f" ] || continue
+    p="$(jq -r '.path // empty' "$f")"
+    [ -n "$p" ] || continue
+    p="$(cd "$(expand_tilde "$p")" 2>/dev/null && pwd -P)" || continue
+    if [ "$TARGET" = "$p" ] || [ "${TARGET#"$p"/}" != "$TARGET" ]; then
+      [ "${#p}" -gt "$best" ] && { best=${#p}; PROFILE_FILE="$f"; }
+    fi
+  done
+fi
+if [ -n "$PROFILE_FILE" ]; then
+  CONFIG="$(jq -s '.[0] * .[1]' <(printf '%s' "$CONFIG") "$PROFILE_FILE")" \
+    || { echo "claude-box: $PROFILE_FILE is not valid JSON." >&2; exit 1; }
+  echo "claude-box: profile ${PROFILE_FILE##*/}" >&2
+  set_workspace                      # the profile may point at another workspace
+  check_host_files
+  # `workdir` (relative to the workspace) is the target unless a dir was given.
+  WORKDIR_CFG="$(cfg workdir)"
+  if [ -z "$EXPLICIT_DIR" ] && [ -n "$WORKDIR_CFG" ]; then
+    TARGET="$(cd "$WS_ROOT/$WORKDIR_CFG" 2>/dev/null && pwd -P)" \
+      || { echo "claude-box: workdir '$WORKDIR_CFG' not found under $WS_ROOT_HOST." >&2; exit 1; }
+  fi
+fi
+
+# Only root is implemented so far (state mount, baked /root paths, installs).
+case "$(cfg user)" in
+  ""|root) ;;
+  *) echo "claude-box: user '$(cfg user)' is not supported yet; use \"root\"." >&2; exit 1 ;;
+esac
+
+# What to run: config `entrypoint` (argv), default claude. A first CLI arg that
+# is not a flag replaces it (`./claude-box bash`, `./claude-box shell`); every
+# other arg is appended. model/effort become claude flags unless given.
+ENTRY=()
+while IFS= read -r line; do ENTRY+=("$line"); done < <(
+  jq -r '(.entrypoint // ["claude"]) | if type == "array" then .[] else . end' <<<"$CONFIG")
+[ "${#ENTRY[@]}" -gt 0 ] || { echo "claude-box: entrypoint is empty." >&2; exit 1; }
+if [ -n "${1:-}" ] && [ "${1#-}" = "$1" ]; then
+  ENTRY=("$1"); shift
+  [ "${ENTRY[0]}" = shell ] && ENTRY=(bash)
+fi
+if [ "${ENTRY[0]}" = claude ]; then
+  has_flag() {   # has_flag --flag args… → 0 when args contain --flag or --flag=…
+    local want="$1" f; shift
+    for f in "$@"; do
+      if [ "$f" = "$want" ] || [ "${f#"$want"=}" != "$f" ]; then return 0; fi
+    done
+    return 1
+  }
+  MODEL_CFG="$(cfg model)"; EFFORT_CFG="$(cfg effort)"
+  if [ -n "$MODEL_CFG" ] && ! has_flag --model ${@+"$@"}; then ENTRY+=(--model "$MODEL_CFG"); fi
+  if [ -n "$EFFORT_CFG" ] && ! has_flag --effort ${@+"$@"}; then ENTRY+=(--effort "$EFFORT_CFG"); fi
+fi
+
+# Security policy → Claude Code's managed settings. No `security` block means no
+# policy, so refuse unless the config opts out explicitly ({"unrestricted": true}).
+if ! jq -e '.security | type == "object"' <<<"$CONFIG" >/dev/null; then
+  echo "claude-box: config has no \"security\" block; refusing to start without a policy." >&2
+  echo "claude-box: add one, or {\"security\": {\"unrestricted\": true}} to run with none." >&2
+  exit 1
+fi
+POLICY_TMP="$(mktemp -d)"
+POLICY_TMP="$(cd "$POLICY_TMP" && pwd -P)"
+trap 'rm -rf "$POLICY_TMP"' EXIT
+jq '.security | del(.unrestricted)' <<<"$CONFIG" > "$POLICY_TMP/50-claude-box.json"
 
 # Where the workspace lands INSIDE the container (~/workspace for its root
 # user). The image also symlinks /workspace -> here, so absolute /workspace/... paths
@@ -205,8 +321,22 @@ for pair in "policy.d:/etc/claude-code/managed-settings.d" "claude:/etc/claude-c
     echo "claude-box: refusing to mount $src at $dst — it must be its own folder, outside $WS_ROOT_HOST and $BOX_STATE_DIR, not containing $HOST_CUSTOM_DIR, and without commas in its path." >&2
     exit 1
   fi
-  RO_ARGS+=(--mount "type=bind,source=$src,target=$dst,readonly")
+  if [ "$dst" = /etc/claude-code/managed-settings.d ]; then
+    # Merged with the generated policy into one folder, mounted below.
+    for f in "$src"/*.json; do
+      [ -f "$f" ] || continue
+      [ "${f##*/}" != 50-claude-box.json ] || { echo "claude-box: $f collides with the generated policy name." >&2; exit 1; }
+      cp "$f" "$POLICY_TMP/"
+    done
+  else
+    RO_ARGS+=(--mount "type=bind,source=$src,target=$dst,readonly")
+  fi
 done
+if in_ws_root "$POLICY_TMP" || [ "${POLICY_TMP#*,}" != "$POLICY_TMP" ]; then
+  echo "claude-box: refusing generated policy dir $POLICY_TMP (inside $WS_ROOT_HOST or has a comma); set TMPDIR elsewhere." >&2
+  exit 1
+fi
+RO_ARGS+=(--mount "type=bind,source=$POLICY_TMP,target=/etc/claude-code/managed-settings.d,readonly")
 
 # No SSH: the host agent is NOT forwarded. Its keys reach your whole GitHub
 # account and any other host that trusts them, with no expiry, and could sign
@@ -231,21 +361,12 @@ GIT_EMAIL="${CLAUDE_BOX_GIT_EMAIL:-$(git config --global --includes user.email 2
 [ -n "$GIT_NAME" ]  && AUTH_ARGS+=(-e "CLAUDE_BOX_GIT_NAME=$GIT_NAME")
 [ -n "$GIT_EMAIL" ] && AUTH_ARGS+=(-e "CLAUDE_BOX_GIT_EMAIL=$GIT_EMAIL")
 
-if [ "${1:-}" = "shell" ]; then
-  shift
-  exec container run --rm -it \
-    -m "$CLAUDE_BOX_MEM" -c "$CLAUDE_BOX_CPUS" \
-    -v "$BOX_STATE_DIR:/root/.claude" \
-    "${RO_ARGS[@]}" \
-    ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
-    -v "$MOUNT_SRC:$CONTAINER_WS" -w "$WORKDIR" \
-    "$IMAGE" bash "$@"
-fi
-
-exec container run --rm -it \
+rc=0
+container run --rm -it \
   -m "$CLAUDE_BOX_MEM" -c "$CLAUDE_BOX_CPUS" \
   -v "$BOX_STATE_DIR:/root/.claude" \
   "${RO_ARGS[@]}" \
   ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
   -v "$MOUNT_SRC:$CONTAINER_WS" -w "$WORKDIR" \
-  "$IMAGE" "$@"
+  "$IMAGE" "${ENTRY[@]}" ${@+"$@"} || rc=$?
+exit "$rc"
