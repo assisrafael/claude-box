@@ -27,8 +27,15 @@ Requires macOS 26 + Apple Silicon, the `container` CLI, `jq`, and Rosetta
 ./claude-box [dir] [args]     # run claude on dir (default: current dir); args go to claude
 ./claude-box [dir] shell      # bash inside the box
 ./claude-box init [dir]       # create/replace the per-folder config (interview)
+./claude-box bg [dir] <cmd>   # run <cmd> in the box in the background, no terminal needed
 ./claude-box stop             # stop the container daemon
 ```
+
+`bg` runs the same command detached, with no terminal, and appends its output to
+`~/.config/claude-box/logs/<folder>.log` (host-only, never mounted). Use it for
+long jobs such as a task dispatcher:
+`./claude-box bg ~/ai-workspace/ai-works node dispatcher/dispatch.mjs run`.
+The box gets a terminal (`-it`) only when you have one.
 
 `dir` must be inside the workspace root. To target a directory literally named
 `build`, `init` or `stop`, write `./build` etc.
@@ -108,6 +115,7 @@ skipped without a terminal, outside the workspace root, or when
 | `model`, `effort` | passed as `--model` / `--effort` when the entrypoint is `claude`, unless given on the command line |
 | `workspace` | host workspace root (default `~/ai-workspace`) |
 | `workdir` | start dir, relative to the workspace; used when no dir argument is given |
+| `memory`, `cpus` | VM size for this profile (default `4G` / `2`); `CLAUDE_BOX_MEM` / `CLAUDE_BOX_CPUS` override it |
 | `user` | only `"root"` is supported |
 | `entrypoint` | argv to run (default `["claude"]`). A non-flag first CLI arg replaces it (`bash`, `shell`); other args are appended |
 | `security` | the managed policy, below. **Required**: no block, no start. `{"unrestricted": true}` replaces it with no policy |
@@ -270,6 +278,8 @@ OOM-kill or thrash, which looks like a freeze. Raise it:
 ```sh
 CLAUDE_BOX_MEM=16G CLAUDE_BOX_CPUS=8 ./claude-box <dir>   # defaults: 4G, 2
 ```
+
+or set `memory` and `cpus` in the folder's profile.
 
 To confirm memory is the cause, in `./claude-box shell` run
 `watch -n1 'free -m; ps aux --sort=-%mem | head'`.
