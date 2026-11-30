@@ -75,24 +75,24 @@ ask() {
 # PROFILE_FILE. Asks the basics only; edit the file for workdir/user.
 init_profile() {
   local target="$1" name path model effort entry sec ws ws_default ws_real
-  name="$(basename "$target" | tr -c 'A-Za-z0-9._\n-' '-')"
   note "configuring $target (Enter accepts the [default])"
-  while :; do
-    ask "profile name" "$name"; name="$REPLY_VAL"
-    case "$name" in ""|.*|*[!A-Za-z0-9._-]*) echo "  use letters, digits, . _ - (not leading .)" >&2; continue ;; esac
-    if [ -e "$CFG_DIR/folders/$name.json" ]; then
-      ask "  $name.json exists; overwrite? (y/N)" "n"
-      case "$REPLY_VAL" in y|Y|yes) ;; *) continue ;; esac
-    fi
-    break
-  done
   ws_default="$(jq -r '.workspace // "~/ai-workspace"' <<<"$CONFIG")"
   ask "workspace root mounted at ~/workspace" "$ws_default"; ws="$REPLY_VAL"
   ws_real="$(cd "$(expand_tilde "$ws")" 2>/dev/null && pwd -P)" || die "workspace $ws does not exist."
   under "$target" "$ws_real" || die "$target is not inside the workspace $ws."
-  # A sub-workspace profile covers everything under it; otherwise just this folder.
-  if [ "$ws" = "$ws_default" ]; then path="$target"; ws=""; else path="$ws_real"; fi
-  ask "folder this applies to (and below)" "$path"; path="$REPLY_VAL"
+  if [ "$ws" = "$ws_default" ]; then
+    ws=""
+    ask "folder this applies to (and below)" "$target"; path="$REPLY_VAL"
+  else
+    path="$ws_real"        # a sub-workspace profile covers everything in it
+  fi
+  # The profile is named after the folder it covers (the workspace, for a sub-workspace).
+  name="$(basename "$path" | tr -c 'A-Za-z0-9._\n-' '-')"
+  case "$name" in ""|.*) die "cannot name a profile after '$path'; use a folder with a plain name." ;; esac
+  if [ -e "$CFG_DIR/folders/$name.json" ]; then
+    ask "$name.json exists; overwrite? (y/N)" "n"
+    case "$REPLY_VAL" in y|Y|yes) ;; *) die "kept the existing $name.json." ;; esac
+  fi
   ask "model (blank = Claude Code's default)" ""; model="$REPLY_VAL"
   ask "effort (blank = default; low|medium|high|xhigh|max)" ""; effort="$REPLY_VAL"
   ask "entrypoint: claude or bash" "claude"; entry="$REPLY_VAL"

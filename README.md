@@ -66,8 +66,8 @@ To isolate a group of repos, give them their own workspace root: a profile with
 `./claude-box ~/ai-workspace/sample-workspace/sample-working-dir` then mounts
 only `sample-workspace/` at `~/workspace` and starts in `sample-working-dir`;
 siblings of `sample-workspace` stay invisible, and it gets its own
-`.pnpm-store`. Answer the workspace question in `init` (the folder then defaults
-to the workspace, so one profile covers everything under it), or write it by hand:
+`.pnpm-store`. Answer the workspace question in `init` (the profile then covers
+everything under it and is named after it), or write it by hand:
 
 ```json
 { "path": "~/ai-workspace/sample-workspace", "workspace": "~/ai-workspace/sample-workspace" }
@@ -95,9 +95,10 @@ gh-token               optional box GitHub token (below)
 the target dir, or the one named by `CLAUDE_BOX_PROFILE=<name>`. The runner
 prints `claude-box: profile <name>.json` when one applies.
 
-**First run in a folder:** with no match, the runner asks for name, workspace
-root, folder, model, effort, entrypoint and security preset, and saves `folders/<name>.json`.
-Press Enter for the defaults. `./claude-box init [dir]` runs it on demand. It is
+**First run in a folder:** with no match, the runner asks for the workspace
+root, the folder (only for the default workspace), model, effort, entrypoint and
+security preset, and saves `folders/<name>.json`, named after the folder it
+covers (the workspace folder, for a sub-workspace). Press Enter for the defaults. `./claude-box init [dir]` runs it on demand. It is
 skipped without a terminal, outside the workspace root, or when
 `CLAUDE_BOX_PROFILE` or `CLAUDE_BOX_NO_INIT=1` is set. A file holding only
 `path` stops the question from returning.
