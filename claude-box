@@ -1,48 +1,29 @@
 #!/usr/bin/env bash
 # claude-box — run the Claude Code CLI inside an Apple `container` sandbox.
 #
-#   ./claude-box build           Build (or rebuild) the image (pulls git-config)
-#   ./claude-box                 Run `claude` on the CURRENT directory
-#   ./claude-box <dir>           Run `claude` on <dir> (both must be in ~/ai-workspace)
-#   ./claude-box [<dir>] <args>  Pass args to claude (e.g. --resume, --model …)
-#   ./claude-box [<dir>] shell   Drop into a bash shell inside the sandbox
-#   ./claude-box stop            Stop the Apple container daemon
-#   ./claude-box init [<dir>]    Create/replace the per-folder config by interview
+#   ./claude-box build           build (or rebuild) the image
+#   ./claude-box [dir] [args]    run claude on dir (default $PWD); args go to claude
+#   ./claude-box [dir] shell     bash inside the box
+#   ./claude-box init [dir]      create/replace the per-folder config (interview)
+#   ./claude-box stop            stop the container daemon
 #
-# The target dir defaults to $PWD. If the FIRST argument is an existing
-# directory, it is used instead and dropped from the args given to claude.
-#
-# Mount vs. working dir: if the target is $HOME/ai-workspace or under it, the
-# WHOLE workspace root is mounted at ~/workspace (so sibling dirs like repos/
-# stay reachable) and claude's working dir is set to the target's subpath — this
-# is what lets a project's .claude/agents load while keeping the clones
-# available. Inside the box /workspace remains a symlink to it so existing
-# absolute paths keep working.
-#
-# $HOME/ai-workspace is BOX-ONLY: the host never runs git or project tools in
-# it. Any other target is refused.
-#
-# Auth is DECOUPLED + PERSISTENT: credentials live in $BOX_STATE_DIR on the host
-# and are bind-mounted in, so you log in once and never again. The host Keychain
-# and any Claude Code agents running outside the container are never touched.
+# Config lives on the host in $CFG_DIR, which is never mounted writable, so a
+# session can't loosen its own settings. The box works only under the box-only
+# workspace root (default ~/ai-workspace), mounted whole at ~/workspace: the box
+# can plant config and hooks there that the host would run, so the host never
+# touches it and any target outside it is refused. See README.md.
 set -euo pipefail
 
 IMAGE="claude-box:latest"
-# Build context = this script's own dir, so the repo stays relocatable.
+CONTAINER_WS="/root/workspace"   # /workspace is a symlink to it in the image
 SETUP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-
-# --- Host-side config ---------------------------------------------------------
-# Everything configurable lives in $CFG_DIR, on the host, outside every mount the
-# box can write — so a session can never loosen its own settings:
-#   defaults.json          seeded from defaults.example.json on first run
-#   folders/<name>.json    per-folder overrides, deep-merged over the defaults;
-#                          matched by its "path" (longest prefix of the target
-#                          dir wins) or picked with CLAUDE_BOX_PROFILE=<name>
-# Keys: model, effort, workspace, workdir, user, entrypoint, security.
 CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-box"
-command -v jq >/dev/null || { echo "claude-box: jq is required." >&2; exit 1; }
-mkdir -p "$CFG_DIR/folders"
-[ -f "$CFG_DIR/defaults.json" ] || cp "$SETUP_DIR/defaults.example.json" "$CFG_DIR/defaults.json"
+BOX_STATE_DIR="$HOME/Library/Application Support/claude-box"   # box's ~/.claude
+CLAUDE_BOX_MEM="${CLAUDE_BOX_MEM:-4G}"     # each background agent is a full
+CLAUDE_BOX_CPUS="${CLAUDE_BOX_CPUS:-2}"    # Node process: raise for fan-out
+
+die() { echo "claude-box: $*" >&2; exit 1; }
+note() { echo "claude-box: $*" >&2; }
 
 expand_tilde() {
   case "$1" in
@@ -52,11 +33,36 @@ expand_tilde() {
   esac
 }
 
-CONFIG="$(jq -e 'if type == "object" then . else error("not an object") end' "$CFG_DIR/defaults.json")" \
-  || { echo "claude-box: $CFG_DIR/defaults.json is not a valid JSON object." >&2; exit 1; }
+# under <path> <dir> → 0 when path is dir or inside it.
+under() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }
+
+# --- Config -------------------------------------------------------------------
 
 # cfg <key> → the value as a string, "" when unset or null.
 cfg() { jq -r --arg k "$1" '.[$k] // empty' <<<"$CONFIG"; }
+
+# Workspace root (as written, and resolved), from the current $CONFIG.
+set_workspace() {
+  WS_ROOT_HOST="$(expand_tilde "$(jq -r '.workspace // "~/ai-workspace"' <<<"$CONFIG")")"
+  WS_ROOT="$(cd "$WS_ROOT_HOST" 2>/dev/null && pwd -P || true)"
+}
+
+in_ws_root() { [ -n "$WS_ROOT" ] && under "$1" "$WS_ROOT"; }
+
+# box_writable <path> → 0 when the box can write there (workspace or state dir).
+box_writable() { in_ws_root "$1" || under "$1" "$BOX_STATE_DIR"; }
+
+# The runner, Dockerfile and config take effect on the host, so the box must not
+# reach them. (A copy the box already changed can't enforce this; the check just
+# keeps you from running a clone the box can reach.)
+check_host_files() {
+  if in_ws_root "$SETUP_DIR"; then
+    die "refusing to run from $SETUP_DIR: it is inside the box-only root ($WS_ROOT_HOST). Use a clone outside it and bring box changes over as commits."
+  fi
+  if in_ws_root "$CFG_REAL"; then
+    die "refusing to use config in $CFG_REAL: it is inside the box-only root ($WS_ROOT_HOST)."
+  fi
+}
 
 # ask <prompt> <default> → reads one line from the terminal into $REPLY_VAL.
 ask() {
@@ -65,13 +71,12 @@ ask() {
   REPLY_VAL="${ans:-$2}"
 }
 
-# init_profile <target> → interview the user and write folders/<name>.json.
-# Sets PROFILE_FILE. Asks only per-folder basics; policy comes from defaults.json
-# unless you type "unrestricted"; workspace/workdir/user are edited by hand.
+# init_profile <target> → interview the user, write folders/<name>.json, set
+# PROFILE_FILE. Asks the basics only; edit the file for workspace/workdir/user.
 init_profile() {
-  local target="$1" name path model effort entry sec ans
+  local target="$1" name path model effort entry sec
   name="$(basename "$target" | tr -c 'A-Za-z0-9._\n-' '-')"
-  echo "claude-box: configuring $target (Enter accepts the [default])" >&2
+  note "configuring $target (Enter accepts the [default])"
   while :; do
     ask "profile name" "$name"; name="$REPLY_VAL"
     case "$name" in ""|.*|*[!A-Za-z0-9._-]*) echo "  use letters, digits, . _ - (not leading .)" >&2; continue ;; esac
@@ -86,14 +91,14 @@ init_profile() {
   ask "effort (blank = default; low|medium|high|xhigh|max)" ""; effort="$REPLY_VAL"
   ask "entrypoint: claude or bash" "claude"; entry="$REPLY_VAL"
   ask "security: default (policy from defaults.json) or unrestricted" "default"; sec="$REPLY_VAL"
-  case "$model$effort" in *[!A-Za-z0-9._:\[\]-]*) echo "claude-box: model/effort may only use letters, digits and . _ : [ ] -" >&2; exit 1 ;; esac
-  case "$entry" in ""|*[!A-Za-z0-9._/-]*) echo "claude-box: entrypoint must be a single command name." >&2; exit 1 ;; esac
+  case "$model$effort" in *[!A-Za-z0-9._:\[\]-]*) die "model/effort may only use letters, digits and . _ : [ ] -" ;; esac
+  case "$entry" in ""|*[!A-Za-z0-9._/-]*) die "entrypoint must be a single command name." ;; esac
   case "$sec" in
     default) ;;
     unrestricted)
       ask "  this runs the box with NO policy. Type 'unrestricted' again to confirm" ""
-      [ "$REPLY_VAL" = unrestricted ] || { echo "claude-box: not confirmed; aborting." >&2; exit 1; } ;;
-    *) echo "claude-box: security must be 'default' or 'unrestricted'." >&2; exit 1 ;;
+      [ "$REPLY_VAL" = unrestricted ] || die "not confirmed; aborting." ;;
+    *) die "security must be 'default' or 'unrestricted'." ;;
   esac
   PROFILE_FILE="$CFG_DIR/folders/$name.json"
   jq -n --arg path "$path" --arg model "$model" --arg effort "$effort" \
@@ -104,329 +109,239 @@ init_profile() {
     + (if $entry  != "claude" then {entrypoint: [$entry]} else {} end)
     + (if $sec == "unrestricted" then {security: {unrestricted: true}} else {} end)
   ' > "$PROFILE_FILE"
-  echo "claude-box: wrote $PROFILE_FILE" >&2
+  note "wrote $PROFILE_FILE"
 }
 
-# The box-only workspace root (see "Decouple the MOUNT ROOT" below), from config.
-WS_ROOT_HOST="" WS_ROOT=""
-set_workspace() {
-  WS_ROOT_HOST="$(expand_tilde "$(jq -r '.workspace // "~/ai-workspace"' <<<"$CONFIG")")"
-  WS_ROOT="$(cd "$WS_ROOT_HOST" 2>/dev/null && pwd -P || true)"
-}
-
-in_ws_root() {
-  [ -n "$WS_ROOT" ] && { [ "$1" = "$WS_ROOT" ] || [ "${1#"$WS_ROOT"/}" != "$1" ]; }
-}
-
-# This repo's own files (the runner, Dockerfile, defaults) run or take
-# effect on the HOST, so they must not be writable from inside the box. Refuse
-# every subcommand, `build` and `stop` included, from a clone inside the root.
-# This check lives in the file the box could edit, so it can't stop a copy the
-# box has already changed; it stops you from ever running one it can reach.
-# The config dir is held to the same rule: it must not be inside the root.
-check_host_files() {
-  if in_ws_root "$SETUP_DIR"; then
-    {
-      echo "claude-box: refusing to run from $SETUP_DIR — it is inside the box-only root ($WS_ROOT_HOST)."
-      echo "claude-box: the box can edit files there, and this runner runs on the host. Use a clone"
-      echo "claude-box: outside $WS_ROOT_HOST (bring box changes over as commits: push/fetch or patches)."
-    } >&2
-    exit 1
+# pick_profile <target> → set PROFILE_FILE: $CLAUDE_BOX_PROFILE, else the
+# folders/*.json whose "path" is the longest prefix of the target.
+pick_profile() {
+  PROFILE_FILE=""
+  if [ -n "${CLAUDE_BOX_PROFILE:-}" ]; then
+    PROFILE_FILE="$CFG_DIR/folders/$CLAUDE_BOX_PROFILE.json"
+    [ -f "$PROFILE_FILE" ] || die "no profile $PROFILE_FILE."
+    return 0
   fi
-  local cfg_real; cfg_real="$(cd "$CFG_DIR" && pwd -P)"
-  if in_ws_root "$cfg_real/x"; then
-    echo "claude-box: refusing to use config in $cfg_real — it is inside the box-only root ($WS_ROOT_HOST)." >&2
-    exit 1
-  fi
-}
-set_workspace
-check_host_files
-
-# VM sizing. Each background agent is another full Claude Code (Node) process
-# plus the tools it spawns, so parallel agent fan-out multiplies memory/CPU use.
-# At 4G a few concurrent agents can exhaust the VM's RAM (no swap → OOM kill, or
-# thrashing) which presents as a freeze. Override via env for heavier runs.
-CLAUDE_BOX_MEM="${CLAUDE_BOX_MEM:-4G}"
-CLAUDE_BOX_CPUS="${CLAUDE_BOX_CPUS:-2}"
-# The box's persistent STATE: its ~/.claude (Claude login, settings, sessions,
-# memory), in the macOS app-data dir. It is bind-mounted READ-WRITE at
-# /root/.claude, so every session can read and rewrite anything in it — keep
-# host-only secrets (like the gh-token file below) out of it.
-BOX_STATE_DIR="$HOME/Library/Application Support/claude-box"
-mkdir -p "$BOX_STATE_DIR"
-BOX_STATE_DIR="$(cd "$BOX_STATE_DIR" && pwd -P)"
-
-# Start the Apple container daemon only if it isn't already up.
-ensure_daemon() {
-  if ! container ls >/dev/null 2>&1; then
-    echo "claude-box: starting Apple container daemon…" >&2
-    container system start
-  fi
-}
-
-# Subcommands that are NOT passed to claude.
-case "${1:-}" in
-  build)
-    ensure_daemon
-    # Resolve git-config's current commit and pass it in, so the build
-    # re-downloads it when (and only when) the repo has moved; a fixed ref like
-    # "main" would be served from the layer cache forever. Override with a
-    # branch, tag or SHA. The repo is a GitHub URL without ".git": the Dockerfile
-    # appends /archive/<ref>.tar.gz to it.
-    GIT_CONFIG_REPO="${CLAUDE_BOX_GIT_CONFIG_REPO:-https://github.com/assisrafael/git-config}"
-    GIT_CONFIG_REPO="${GIT_CONFIG_REPO%.git}"
-    GIT_CONFIG_REF="${CLAUDE_BOX_GIT_CONFIG_REF:-$(git ls-remote "$GIT_CONFIG_REPO" HEAD 2>/dev/null | cut -f1)}"
-    if [ -z "$GIT_CONFIG_REF" ]; then
-      echo "claude-box: could not resolve $GIT_CONFIG_REPO; building with its default branch (may reuse a cached copy)." >&2
-      GIT_CONFIG_REF=main
-    fi
-    exec container build -t "$IMAGE" \
-      --build-arg "GIT_CONFIG_REPO=$GIT_CONFIG_REPO" \
-      --build-arg "GIT_CONFIG_REF=$GIT_CONFIG_REF" \
-      "$SETUP_DIR"
-    ;;
-  stop)  exec container system stop ;;
-esac
-
-# `init [dir]` runs the per-folder interview instead of starting the box.
-INIT_ONLY=""
-if [ "${1:-}" = init ]; then INIT_ONLY=1; shift; fi
-
-# Target dir = current dir, unless the first arg is an existing directory.
-TARGET="$PWD"
-EXPLICIT_DIR=""
-if [ -n "${1:-}" ] && [ -d "$1" ]; then
-  TARGET="$(cd "$1" && pwd -P)"      # resolve to an absolute host path
-  EXPLICIT_DIR=1
-  shift
-fi
-
-# Pick the folder config: CLAUDE_BOX_PROFILE=<name>, else the folders/*.json
-# whose "path" is the longest prefix of the target.
-PROFILE_FILE=""
-if [ -n "${CLAUDE_BOX_PROFILE:-}" ]; then
-  PROFILE_FILE="$CFG_DIR/folders/$CLAUDE_BOX_PROFILE.json"
-  [ -f "$PROFILE_FILE" ] || { echo "claude-box: no profile $PROFILE_FILE." >&2; exit 1; }
-else
-  best=-1
+  local f p best=-1
   for f in "$CFG_DIR"/folders/*.json; do
     [ -f "$f" ] || continue
     p="$(jq -r '.path // empty' "$f")"
     [ -n "$p" ] || continue
     p="$(cd "$(expand_tilde "$p")" 2>/dev/null && pwd -P)" || continue
-    if [ "$TARGET" = "$p" ] || [ "${TARGET#"$p"/}" != "$TARGET" ]; then
-      [ "${#p}" -gt "$best" ] && { best=${#p}; PROFILE_FILE="$f"; }
+    if under "$1" "$p" && [ "${#p}" -gt "$best" ]; then best=${#p}; PROFILE_FILE="$f"; fi
+  done
+  return 0
+}
+
+# --- Subcommands --------------------------------------------------------------
+
+ensure_daemon() {
+  container ls >/dev/null 2>&1 && return 0
+  note "starting Apple container daemon…"
+  container system start
+}
+
+build_image() {
+  ensure_daemon
+  # Pass git-config's current commit so the build re-downloads it only when the
+  # repo has moved (a fixed ref like "main" would be cached forever).
+  local repo ref
+  repo="${CLAUDE_BOX_GIT_CONFIG_REPO:-https://github.com/assisrafael/git-config}"
+  repo="${repo%.git}"
+  ref="${CLAUDE_BOX_GIT_CONFIG_REF:-$(git ls-remote "$repo" HEAD 2>/dev/null | cut -f1)}"
+  if [ -z "$ref" ]; then
+    note "could not resolve $repo; building with its default branch (may reuse a cached copy)."
+    ref=main
+  fi
+  exec container build -t "$IMAGE" \
+    --build-arg "GIT_CONFIG_REPO=$repo" --build-arg "GIT_CONFIG_REF=$ref" \
+    "$SETUP_DIR"
+}
+
+# --- Run: what to start, and with what ------------------------------------------
+
+# has_flag --flag args… → 0 when args contain --flag or --flag=…
+has_flag() {
+  local want="$1" f; shift
+  for f in "$@"; do
+    if [ "$f" = "$want" ] || [ "${f#"$want"=}" != "$f" ]; then return 0; fi
+  done
+  return 1
+}
+
+# resolve_entry [args…] → ENTRY: $CMD_OVERRIDE (bash, shell, …) if set, else the
+# config `entrypoint` (default claude). For claude, model/effort become flags
+# unless the args already carry them.
+resolve_entry() {
+  local line model effort
+  ENTRY=()
+  if [ -n "$CMD_OVERRIDE" ]; then
+    ENTRY=("$CMD_OVERRIDE")
+    [ "$CMD_OVERRIDE" != shell ] || ENTRY=(bash)
+  else
+    while IFS= read -r line; do ENTRY+=("$line"); done < <(
+      jq -r '(.entrypoint // ["claude"]) | if type == "array" then .[] else . end' <<<"$CONFIG")
+    [ "${#ENTRY[@]}" -gt 0 ] || die "entrypoint is empty."
+  fi
+  [ "${ENTRY[0]}" = claude ] || return 0
+  model="$(cfg model)"; effort="$(cfg effort)"
+  if [ -n "$model" ] && ! has_flag --model ${@+"$@"}; then ENTRY+=(--model "$model"); fi
+  if [ -n "$effort" ] && ! has_flag --effort ${@+"$@"}; then ENTRY+=(--effort "$effort"); fi
+  return 0
+}
+
+# Write the `security` block as managed policy into $POLICY_TMP (mounted
+# read-only in the box). No block means no policy, so refuse unless it opts out.
+write_policy() {
+  jq -e '.security | type == "object"' <<<"$CONFIG" >/dev/null || {
+    note "config has no \"security\" block; refusing to start without a policy."
+    die "add one, or {\"security\": {\"unrestricted\": true}} to run with none."
+  }
+  POLICY_TMP="$(mktemp -d)"
+  POLICY_TMP="$(cd "$POLICY_TMP" && pwd -P)"
+  trap 'rm -rf "$POLICY_TMP"' EXIT
+  if in_ws_root "$POLICY_TMP" || [ "${POLICY_TMP#*,}" != "$POLICY_TMP" ]; then
+    die "refusing generated policy dir $POLICY_TMP (inside $WS_ROOT_HOST or has a comma); set TMPDIR elsewhere."
+  fi
+  jq '.security | if .unrestricted == true then {} else del(.unrestricted) end' \
+    <<<"$CONFIG" > "$POLICY_TMP/50-claude-box.json"
+}
+
+# Host-side customization, mounted read-only where Claude Code reads policy:
+#   policy.d/ → merged into $POLICY_TMP (managed-settings.d)
+#   claude/   → /etc/claude-code/.claude (rules, skills, agents, commands)
+# Only these subfolders are mounted, never $CFG_DIR itself: it holds the token.
+add_custom_mounts() {
+  local pair src dst f
+  for pair in "policy.d:/etc/claude-code/managed-settings.d" "claude:/etc/claude-code/.claude"; do
+    src="$CFG_DIR/${pair%%:*}"
+    dst="${pair#*:}"
+    mkdir -p "$src"
+    src="$(cd "$src" && pwd -P)"       # follow symlinks before checking
+    # Refuse a folder the box can write, one that is or contains $CFG_DIR, or a
+    # comma in the path (it would split the --mount option list).
+    if box_writable "$src" || under "$CFG_REAL" "$src" || [ "${src#*,}" != "$src" ]; then
+      die "refusing to mount $src at $dst: it must be its own folder, outside $WS_ROOT_HOST and $BOX_STATE_DIR, not containing $CFG_REAL, and without commas in its path."
+    fi
+    if [ "${dst##*/}" = managed-settings.d ]; then
+      for f in "$src"/*.json; do
+        [ -f "$f" ] || continue
+        [ "${f##*/}" != 50-claude-box.json ] || die "$f collides with the generated policy name."
+        cp "$f" "$POLICY_TMP/"
+      done
+    else
+      RO_ARGS+=(--mount "type=bind,source=$src,target=$dst,readonly")
     fi
   done
+  RO_ARGS+=(--mount "type=bind,source=$POLICY_TMP,target=/etc/claude-code/managed-settings.d,readonly")
+}
+
+# Credentials issued for the box only, never the host's own:
+#  - GH_TOKEN: $CLAUDE_BOX_GH_TOKEN, else the mode-600 file $CFG_DIR/gh-token.
+#    Passed as `-e GH_TOKEN` without a value, so it stays out of `ps`.
+#  - git name/email: the only git settings taken from the host.
+#  - no SSH agent: its keys reach everything and could sign "Verified" commits.
+add_auth_args() {
+  local token="${CLAUDE_BOX_GH_TOKEN:-}" file="$CFG_DIR/gh-token" name email
+  if [ -z "$token" ] && [ -f "$file" ]; then
+    if box_writable "$CFG_REAL" || [ -n "$(find "$file" \( -perm -040 -o -perm -004 \) 2>/dev/null)" ]; then
+      note "ignoring $file: it must be mode 600 and outside both $WS_ROOT_HOST and $BOX_STATE_DIR, which are mounted into the box."
+    else
+      token="$(tr -d '[:space:]' < "$file")"
+    fi
+  fi
+  unset GH_TOKEN GITHUB_TOKEN
+  if [ -n "$token" ]; then
+    export GH_TOKEN="$token"
+    AUTH_ARGS+=(-e GH_TOKEN)
+  fi
+  [ -z "${CLAUDE_BOX_SKIP_UPDATE:-}" ] || AUTH_ARGS+=(-e "CLAUDE_BOX_SKIP_UPDATE=$CLAUDE_BOX_SKIP_UPDATE")
+  # --includes: git-config keeps the identity in ~/.gitconfig.local, included by ~/.gitconfig.
+  name="${CLAUDE_BOX_GIT_NAME:-$(git config --global --includes user.name 2>/dev/null || true)}"
+  email="${CLAUDE_BOX_GIT_EMAIL:-$(git config --global --includes user.email 2>/dev/null || true)}"
+  [ -z "$name" ]  || AUTH_ARGS+=(-e "CLAUDE_BOX_GIT_NAME=$name")
+  [ -z "$email" ] || AUTH_ARGS+=(-e "CLAUDE_BOX_GIT_EMAIL=$email")
+  return 0
+}
+
+# --- Main ---------------------------------------------------------------------
+
+command -v jq >/dev/null || die "jq is required."
+mkdir -p "$CFG_DIR/folders" "$BOX_STATE_DIR"
+CFG_REAL="$(cd "$CFG_DIR" && pwd -P)"
+BOX_STATE_DIR="$(cd "$BOX_STATE_DIR" && pwd -P)"
+[ -f "$CFG_DIR/defaults.json" ] || cp "$SETUP_DIR/defaults.example.json" "$CFG_DIR/defaults.json"
+CONFIG="$(jq -e 'if type == "object" then . else error("not an object") end' "$CFG_DIR/defaults.json")" \
+  || die "$CFG_DIR/defaults.json is not a valid JSON object."
+set_workspace
+check_host_files
+
+case "${1:-}" in
+  build) build_image ;;
+  stop)  exec container system stop ;;
+esac
+
+INIT_ONLY=""
+if [ "${1:-}" = init ]; then INIT_ONLY=1; shift; fi
+
+# Target = $PWD, unless the first arg is an existing directory (consumed).
+TARGET="$PWD"
+EXPLICIT_DIR=""
+if [ -n "${1:-}" ] && [ -d "$1" ]; then
+  TARGET="$(cd "$1" && pwd -P)"
+  EXPLICIT_DIR=1
+  shift
 fi
-# No profile matched: interview the user (TTY only, once; the answer is saved).
-# `init` always interviews. Only targets inside the workspace root qualify.
+
+# No profile matched: interview once, on a terminal, for targets in the
+# workspace root (the answers are saved). `init` always interviews.
+pick_profile "$TARGET"
 if [ -n "$INIT_ONLY" ] || { [ -z "$PROFILE_FILE" ] && [ -z "${CLAUDE_BOX_PROFILE:-}" ] \
      && [ -z "${CLAUDE_BOX_NO_INIT:-}" ] && [ -t 0 ] && [ -t 1 ]; }; then
   if in_ws_root "$TARGET"; then
     init_profile "$TARGET"
   elif [ -n "$INIT_ONLY" ]; then
-    echo "claude-box: $TARGET is outside the box-only root ($WS_ROOT_HOST); nothing to configure." >&2
-    exit 1
+    die "$TARGET is outside the box-only root ($WS_ROOT_HOST); nothing to configure."
   fi
 fi
 [ -z "$INIT_ONLY" ] || exit 0
 
 if [ -n "$PROFILE_FILE" ]; then
   CONFIG="$(jq -s '.[0] * .[1]' <(printf '%s' "$CONFIG") "$PROFILE_FILE")" \
-    || { echo "claude-box: $PROFILE_FILE is not valid JSON." >&2; exit 1; }
-  echo "claude-box: profile ${PROFILE_FILE##*/}" >&2
+    || die "$PROFILE_FILE is not valid JSON."
+  note "profile ${PROFILE_FILE##*/}"
   set_workspace                      # the profile may point at another workspace
   check_host_files
   # `workdir` (relative to the workspace) is the target unless a dir was given.
-  WORKDIR_CFG="$(cfg workdir)"
-  if [ -z "$EXPLICIT_DIR" ] && [ -n "$WORKDIR_CFG" ]; then
-    TARGET="$(cd "$WS_ROOT/$WORKDIR_CFG" 2>/dev/null && pwd -P)" \
-      || { echo "claude-box: workdir '$WORKDIR_CFG' not found under $WS_ROOT_HOST." >&2; exit 1; }
+  if [ -z "$EXPLICIT_DIR" ] && [ -n "$(cfg workdir)" ]; then
+    TARGET="$(cd "$WS_ROOT/$(cfg workdir)" 2>/dev/null && pwd -P)" \
+      || die "workdir '$(cfg workdir)' not found under $WS_ROOT_HOST."
   fi
 fi
 
-# Only root is implemented so far (state mount, baked /root paths, installs).
 case "$(cfg user)" in
   ""|root) ;;
-  *) echo "claude-box: user '$(cfg user)' is not supported yet; use \"root\"." >&2; exit 1 ;;
+  *) die "user '$(cfg user)' is not supported yet; use \"root\"." ;;
 esac
 
-# What to run: config `entrypoint` (argv), default claude. A first CLI arg that
-# is not a flag replaces it (`./claude-box bash`, `./claude-box shell`); every
-# other arg is appended. model/effort become claude flags unless given.
-ENTRY=()
-while IFS= read -r line; do ENTRY+=("$line"); done < <(
-  jq -r '(.entrypoint // ["claude"]) | if type == "array" then .[] else . end' <<<"$CONFIG")
-[ "${#ENTRY[@]}" -gt 0 ] || { echo "claude-box: entrypoint is empty." >&2; exit 1; }
-if [ -n "${1:-}" ] && [ "${1#-}" = "$1" ]; then
-  ENTRY=("$1"); shift
-  [ "${ENTRY[0]}" = shell ] && ENTRY=(bash)
-fi
-if [ "${ENTRY[0]}" = claude ]; then
-  has_flag() {   # has_flag --flag args… → 0 when args contain --flag or --flag=…
-    local want="$1" f; shift
-    for f in "$@"; do
-      if [ "$f" = "$want" ] || [ "${f#"$want"=}" != "$f" ]; then return 0; fi
-    done
-    return 1
-  }
-  MODEL_CFG="$(cfg model)"; EFFORT_CFG="$(cfg effort)"
-  if [ -n "$MODEL_CFG" ] && ! has_flag --model ${@+"$@"}; then ENTRY+=(--model "$MODEL_CFG"); fi
-  if [ -n "$EFFORT_CFG" ] && ! has_flag --effort ${@+"$@"}; then ENTRY+=(--effort "$EFFORT_CFG"); fi
-fi
+# A non-flag first arg replaces the configured entrypoint (`bash`, `shell`).
+CMD_OVERRIDE=""
+if [ -n "${1:-}" ] && [ "${1#-}" = "$1" ]; then CMD_OVERRIDE="$1"; shift; fi
+resolve_entry ${@+"$@"}
+write_policy
 
-# Security policy → Claude Code's managed settings. No `security` block means no
-# policy, so refuse unless the config opts out explicitly ({"unrestricted": true}).
-if ! jq -e '.security | type == "object"' <<<"$CONFIG" >/dev/null; then
-  echo "claude-box: config has no \"security\" block; refusing to start without a policy." >&2
-  echo "claude-box: add one, or {\"security\": {\"unrestricted\": true}} to run with none." >&2
-  exit 1
+# Mount the WHOLE workspace root (siblings stay reachable) but start in the
+# target's subpath, so a project's .claude/agents load. Outside it: refused.
+if ! in_ws_root "$TARGET"; then
+  [ -n "$WS_ROOT" ] || note "$WS_ROOT_HOST does not exist; create it and clone the repos the box should work on there."
+  die "refusing to mount $TARGET: it is outside the box-only root ($WS_ROOT_HOST). The box works only in its own clones; exchange work with host clones via push/fetch."
 fi
-POLICY_TMP="$(mktemp -d)"
-POLICY_TMP="$(cd "$POLICY_TMP" && pwd -P)"
-trap 'rm -rf "$POLICY_TMP"' EXIT
-jq '.security | if .unrestricted == true then {} else del(.unrestricted) end' <<<"$CONFIG" > "$POLICY_TMP/50-claude-box.json"
-
-# Where the workspace lands INSIDE the container (~/workspace for its root
-# user). The image also symlinks /workspace -> here, so absolute /workspace/... paths
-# baked into git worktrees, agent definitions and docs keep resolving.
-CONTAINER_WS="/root/workspace"
-
-# Decouple the MOUNT ROOT from the in-container WORKING DIR.
-# The multi-repo workspace root ($HOME/ai-workspace) holds sibling dirs that may
-# reference one another, while a project's .claude/agents only load when claude
-# starts *inside* that project. So mount the WHOLE root at $CONTAINER_WS
-# (siblings stay reachable) but set -w to TARGET's subpath.
-#
-# The root is also BOX-ONLY: the host never runs git or project tooling in it.
-# The box can write anything there — .git/config (core.fsmonitor, hooksPath,
-# sshCommand, filters…), .git/hooks, Makefiles, package.json scripts — and the
-# host would execute it the next time it touched the repo. Work crosses to the
-# host only through the remote (push/fetch), i.e. as commits, never as config.
-# So a target OUTSIDE the root (typically a host clone) is refused, with no
-# override: mounting anything else (in the worst case $HOME, with ~/.ssh, shell
-# rc files and LaunchAgents) would hand the box a way to run code on the host.
-# (WS_ROOT and in_ws_root are set at the top of this script.)
-if in_ws_root "$TARGET"; then
-  MOUNT_SRC="$WS_ROOT"
-  REL="${TARGET#"$WS_ROOT"}"         # "" when TARGET == root, else "/<subpath>"
-  WORKDIR="$CONTAINER_WS$REL"
-else
-  {
-    echo "claude-box: refusing to mount $TARGET — it is outside the box-only root ($WS_ROOT_HOST)."
-    [ -z "$WS_ROOT" ] && echo "claude-box: $WS_ROOT_HOST does not exist; create it and clone the repos the box should work on there."
-    echo "claude-box: the box can plant config and hooks that the host would later run, so the"
-    echo "claude-box: box works only in its own clones; exchange work with host clones via push/fetch."
-  } >&2
-  exit 1
-fi
+WORKDIR="$CONTAINER_WS${TARGET#"$WS_ROOT"}"
 
 ensure_daemon
-
-# --- Auth wiring: box-scoped credentials only; nothing is copied into the image -
-# Collected as extra `container run` flags so the shell + default paths stay DRY.
 AUTH_ARGS=()
-
-# GitHub CLI: only a token issued FOR THE BOX is passed in — never the host's
-# own `gh` session or an exported GH_TOKEN/GITHUB_TOKEN, which carry your full
-# GitHub reach. Use a fine-grained PAT scoped to the repos the box works on
-# (Contents + Pull requests read/write; no Workflows, no Administration), from:
-#   1. $CLAUDE_BOX_GH_TOKEN, else
-#   2. the file $GH_TOKEN_FILE (mode 600, outside every mount: not in the
-#      workspace root and not in $BOX_STATE_DIR, where the box could read or
-#      replace it).
-# It is handed over as `-e GH_TOKEN` WITHOUT a value — `container` copies it from
-# this process's environment — so it never appears on the command line (`ps`).
-GH_TOKEN_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-box/gh-token"
-BOX_GH_TOKEN="${CLAUDE_BOX_GH_TOKEN:-}"
-if [ -z "$BOX_GH_TOKEN" ] && [ -f "$GH_TOKEN_FILE" ]; then
-  GH_TOKEN_DIR="$(cd "$(dirname "$GH_TOKEN_FILE")" && pwd -P)"
-  if in_ws_root "$GH_TOKEN_DIR/x" \
-     || [ "$GH_TOKEN_DIR" = "$BOX_STATE_DIR" ] \
-     || [ "${GH_TOKEN_DIR#"$BOX_STATE_DIR"/}" != "$GH_TOKEN_DIR" ] \
-     || [ -n "$(find "$GH_TOKEN_FILE" \( -perm -040 -o -perm -004 \) 2>/dev/null)" ]; then
-    echo "claude-box: ignoring $GH_TOKEN_FILE — it must be mode 600 (not group/world-readable) and outside both $WS_ROOT_HOST and $BOX_STATE_DIR, which are mounted into the box." >&2
-  else
-    BOX_GH_TOKEN="$(tr -d '[:space:]' < "$GH_TOKEN_FILE")"
-  fi
-fi
-unset GH_TOKEN GITHUB_TOKEN
-if [ -n "$BOX_GH_TOKEN" ]; then
-  export GH_TOKEN="$BOX_GH_TOKEN"
-  AUTH_ARGS+=(-e GH_TOKEN)
-fi
-unset BOX_GH_TOKEN
-
-# --- Host-side customization: READ-ONLY, in Claude Code's managed location ----
-# The box's own ~/.claude is writable from inside, so the policy ignores
-# permission rules and MCP servers there (see settings.json). Customizations
-# you want to keep come from two folders next to the gh-token file instead,
-# mounted read-only where Claude Code reads MANAGED (policy) config:
-#   policy.d/ → /etc/claude-code/managed-settings.d   drop-in policy files:
-#               permissions.allow rules, allowedMcpServers entries, …
-#   claude/   → /etc/claude-code/.claude              rules/*.md (like CLAUDE.md),
-#               skills/, agents/, commands/
-# Only the two subfolders are mounted, never their parent: it holds the token.
-# The entrypoint refuses to start unless both arrive read-only.
-HOST_CUSTOM_DIR="$(dirname "$GH_TOKEN_FILE")"
-mkdir -p "$HOST_CUSTOM_DIR"
-HOST_CUSTOM_DIR="$(cd "$HOST_CUSTOM_DIR" && pwd -P)"
 RO_ARGS=()
-for pair in "policy.d:/etc/claude-code/managed-settings.d" "claude:/etc/claude-code/.claude"; do
-  src="$HOST_CUSTOM_DIR/${pair%%:*}"
-  dst="${pair#*:}"
-  mkdir -p "$src"
-  src="$(cd "$src" && pwd -P)"       # follow symlinks before checking where it is
-  # Refuse a folder the box can already write (the workspace root or the state
-  # dir), one that is or contains the token folder, or a path with a comma
-  # (it would split the --mount option list).
-  if in_ws_root "$src" \
-     || [ "$src" = "$BOX_STATE_DIR" ] || [ "${src#"$BOX_STATE_DIR"/}" != "$src" ] \
-     || [ "$src" = "$HOST_CUSTOM_DIR" ] || [ "${HOST_CUSTOM_DIR#"$src"/}" != "$HOST_CUSTOM_DIR" ] \
-     || [ "${src#*,}" != "$src" ]; then
-    echo "claude-box: refusing to mount $src at $dst — it must be its own folder, outside $WS_ROOT_HOST and $BOX_STATE_DIR, not containing $HOST_CUSTOM_DIR, and without commas in its path." >&2
-    exit 1
-  fi
-  if [ "$dst" = /etc/claude-code/managed-settings.d ]; then
-    # Merged with the generated policy into one folder, mounted below.
-    for f in "$src"/*.json; do
-      [ -f "$f" ] || continue
-      [ "${f##*/}" != 50-claude-box.json ] || { echo "claude-box: $f collides with the generated policy name." >&2; exit 1; }
-      cp "$f" "$POLICY_TMP/"
-    done
-  else
-    RO_ARGS+=(--mount "type=bind,source=$src,target=$dst,readonly")
-  fi
-done
-if in_ws_root "$POLICY_TMP" || [ "${POLICY_TMP#*,}" != "$POLICY_TMP" ]; then
-  echo "claude-box: refusing generated policy dir $POLICY_TMP (inside $WS_ROOT_HOST or has a comma); set TMPDIR elsewhere." >&2
-  exit 1
-fi
-RO_ARGS+=(--mount "type=bind,source=$POLICY_TMP,target=/etc/claude-code/managed-settings.d,readonly")
-
-# No SSH: the host agent is NOT forwarded. Its keys reach your whole GitHub
-# account and any other host that trusts them, with no expiry, and could sign
-# "Verified" commits. Git talks to GitHub over HTTPS with the box token above
-# instead (the image makes gh git's credential helper; see Dockerfile).
-
-# Forward the opt-out for the entrypoint's start-time Claude Code refresh, so
-# `CLAUDE_BOX_SKIP_UPDATE=1 ./claude-box …` reaches the container (a fresh env,
-# not the host's). Only passed when set on the host.
-[ -n "${CLAUDE_BOX_SKIP_UPDATE:-}" ] && \
-  AUTH_ARGS+=(-e "CLAUDE_BOX_SKIP_UPDATE=$CLAUDE_BOX_SKIP_UPDATE")
-
-# Git identity: only the two strings cross into the box — the host ~/.gitconfig
-# is NOT mounted (a writable one would let the box plant config the host runs;
-# even read-only it carries macOS-only helpers). The entrypoint writes them as
-# git's SYSTEM-level default, so a repo's own user.* still wins. Signing is
-# deliberately not configured: unsigned commits mark what came from the box.
-# --includes: with --global, git skips [include] unless asked, and git-config
-# keeps the identity in ~/.gitconfig.local, which ~/.gitconfig includes.
-GIT_NAME="${CLAUDE_BOX_GIT_NAME:-$(git config --global --includes user.name 2>/dev/null || true)}"
-GIT_EMAIL="${CLAUDE_BOX_GIT_EMAIL:-$(git config --global --includes user.email 2>/dev/null || true)}"
-[ -n "$GIT_NAME" ]  && AUTH_ARGS+=(-e "CLAUDE_BOX_GIT_NAME=$GIT_NAME")
-[ -n "$GIT_EMAIL" ] && AUTH_ARGS+=(-e "CLAUDE_BOX_GIT_EMAIL=$GIT_EMAIL")
+add_auth_args
+add_custom_mounts
 
 rc=0
 container run --rm -it \
@@ -434,6 +349,6 @@ container run --rm -it \
   -v "$BOX_STATE_DIR:/root/.claude" \
   "${RO_ARGS[@]}" \
   ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
-  -v "$MOUNT_SRC:$CONTAINER_WS" -w "$WORKDIR" \
+  -v "$WS_ROOT:$CONTAINER_WS" -w "$WORKDIR" \
   "$IMAGE" "${ENTRY[@]}" ${@+"$@"} || rc=$?
 exit "$rc"
