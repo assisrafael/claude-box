@@ -102,6 +102,15 @@ reach, so a session can't loosen its own settings. The image carries no policy.
   folders/<name>.json    per-folder overrides, deep-merged over the defaults
 ```
 
+**First run in a folder:** if no folder file matches and you're on a terminal,
+the runner interviews you (name, folder, model, effort, entrypoint, security
+preset) and saves `folders/<name>.json`, so you're asked once. Press Enter
+through it to accept the defaults; a file with just `path` stops the question
+from returning. `./claude-box init [dir]` runs the same interview on demand, and
+`CLAUDE_BOX_NO_INIT=1` skips it. Security offers only `default` (the policy from
+`defaults.json`) or `unrestricted` (typed twice); edit the file for anything
+finer. (To target a directory literally named `init`, write `./init`.)
+
 A folder file applies when its `"path"` is a prefix of the target dir (longest
 wins), or when you set `CLAUDE_BOX_PROFILE=<name>`. Keys:
 
@@ -112,7 +121,7 @@ wins), or when you set `CLAUDE_BOX_PROFILE=<name>`. Keys:
 | `workdir` | start dir, relative to the workspace, used when no dir argument is given |
 | `user` | only `"root"` is supported so far |
 | `entrypoint` | argv to run, default `["claude"]`; a non-flag first CLI arg replaces it (`bash`, `shell`), other args are appended |
-| `security` | the managed (policy) settings, below. **Required**: no block, no start. `{"unrestricted": true}` opts out |
+| `security` | the managed (policy) settings, below. **Required**: no block, no start. `{"unrestricted": true}` opts out and replaces the inherited block |
 
 On every start the runner writes `security` to a fresh temp dir as
 `managed-settings.d/50-claude-box.json`, merges in `policy.d/*.json`, and mounts
