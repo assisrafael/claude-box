@@ -27,6 +27,7 @@ Requires macOS 26 + Apple Silicon, the `container` CLI, `jq`, and Rosetta
 ./claude-box [dir] [args]     # run claude on dir (default: current dir); args go to claude
 ./claude-box [dir] shell      # bash inside the box
 ./claude-box init [dir]       # create/replace the per-folder config (interview)
+./claude-box --publish PORT …  # publish PORT on 127.0.0.1 only (run and bg)
 ./claude-box bg [dir] <cmd>   # run <cmd> in the box in the background, no terminal needed
 ./claude-box stop             # stop the container daemon
 ```
@@ -116,6 +117,7 @@ skipped without a terminal, outside the workspace root, or when
 | `workspace` | host workspace root (default `~/ai-workspace`) |
 | `workdir` | start dir, relative to the workspace; used when no dir argument is given |
 | `memory`, `cpus` | VM size for this profile (default `4G` / `2`); `CLAUDE_BOX_MEM` / `CLAUDE_BOX_CPUS` override it |
+| `publish` | one port to publish on `127.0.0.1` (see "Publishing a port"); `--publish` / `CLAUDE_BOX_PUBLISH` override it |
 | `user` | only `"root"` is supported |
 | `entrypoint` | argv to run (default `["claude"]`). A non-flag first CLI arg replaces it (`bash`, `shell`); other args are appended |
 | `security` | the managed policy, below. **Required**: no block, no start. `{"unrestricted": true}` replaces it with no policy |
@@ -283,6 +285,24 @@ or set `memory` and `cpus` in the folder's profile.
 
 To confirm memory is the cause, in `./claude-box shell` run
 `watch -n1 'free -m; ps aux --sort=-%mem | head'`.
+
+## Publishing a port
+
+Nothing is published by default. To reach a server running in the box from the
+host (for example the control app talking to the engine server), publish one port:
+
+```sh
+./claude-box --publish 8080 <dir>          # flag goes first; also works with bg
+./claude-box bg --publish 8080 <dir> <cmd>
+CLAUDE_BOX_PUBLISH=8080 ./claude-box <dir> # or "publish": 8080 in defaults.json / a profile
+```
+
+The host side is always `127.0.0.1:PORT`, passed to `container run --publish`.
+`PORT` or `127.0.0.1:PORT` is accepted; any other address (`0.0.0.0`, a LAN IP,
+…) is refused. Why loopback only: a port bound to all addresses is reachable by
+every machine on the network, and the service inside has the box's credentials
+and no authentication of its own. On loopback only processes on this Mac can
+connect. The port must be an integer 1-65535; flag beats env, env beats config.
 
 ## pnpm store
 
