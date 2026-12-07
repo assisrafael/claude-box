@@ -6,6 +6,8 @@
 #   ./claude-box [dir] shell     bash inside the box
 #   ./claude-box init [dir]      create/replace the per-folder config (interview)
 #   ./claude-box bg [dir] <cmd>  run <cmd> in the box in the background, log in $CFG_DIR/logs
+#   ./claude-box --publish PORT … publish PORT on 127.0.0.1 only (also `publish` in the
+#                                config, or CLAUDE_BOX_PUBLISH); works with run and bg
 #   ./claude-box stop            stop the container daemon
 #
 # Config lives on the host in $CFG_DIR, which is never mounted writable, so a
@@ -138,6 +140,22 @@ pick_profile() {
   return 0
 }
 
+# publish_spec <value> → PUBLISH_PORT. Accepts PORT or 127.0.0.1:PORT; the host
+# side is always loopback, so any other address is refused (a published port on
+# all addresses would expose the box's service to the whole network).
+publish_spec() {
+  local v="$1" port="$1"
+  case "$v" in
+    *:*)
+      [ "${v%:*}" = 127.0.0.1 ] || die "refusing to publish on '${v%:*}': only 127.0.0.1 (loopback) is allowed."
+      port="${v##*:}" ;;
+  esac
+  case "$port" in ""|*[!0-9]*) die "invalid port '$port': use an integer 1-65535." ;; esac
+  [ "${#port}" -le 5 ] && [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ] \
+    || die "invalid port '$port': use an integer 1-65535."
+  PUBLISH_PORT="$((10#$port))"
+}
+
 # --- Subcommands --------------------------------------------------------------
 
 ensure_daemon() {
@@ -149,12 +167,16 @@ ensure_daemon() {
 # bg [dir] <command…> → the same run, detached, with no terminal; output goes to a
 # log in $CFG_DIR/logs (host-only, never mounted) named after the target folder.
 run_background() {
-  [ "$#" -gt 0 ] || die "usage: claude-box bg [dir] <command…>"
-  local dir="$PWD" log
+  local dir="$PWD" log pub=()
+  case "${1:-}" in
+    --publish)   [ "$#" -ge 2 ] || die "--publish needs a port."; publish_spec "$2"; pub=(--publish "$PUBLISH_PORT"); shift 2 ;;
+    --publish=*) publish_spec "${1#--publish=}"; pub=(--publish "$PUBLISH_PORT"); shift ;;
+  esac
+  [ "$#" -gt 0 ] || die "usage: claude-box bg [--publish PORT] [dir] <command…>"
   [ ! -d "$1" ] || dir="$1"
   mkdir -p "$CFG_DIR/logs"
   log="$CFG_DIR/logs/$(basename "$(cd "$dir" && pwd -P)").log"
-  nohup "$SETUP_DIR/claude-box" "$@" >> "$log" 2>&1 < /dev/null &
+  nohup "$SETUP_DIR/claude-box" ${pub[@]+"${pub[@]}"} "$@" >> "$log" 2>&1 < /dev/null &
   note "running in the background (pid $!), log: $log"
 }
 
@@ -307,6 +329,13 @@ case "${1:-}" in
   bg)    shift; run_background "$@"; exit 0 ;;
 esac
 
+# --publish PORT (or =PORT) must come first; it is the runner's, not claude's.
+PUBLISH_FLAG=""
+case "${1:-}" in
+  --publish)   [ "$#" -ge 2 ] || die "--publish needs a port."; PUBLISH_FLAG="$2"; shift 2 ;;
+  --publish=*) PUBLISH_FLAG="${1#--publish=}"; shift ;;
+esac
+
 INIT_ONLY=""
 if [ "${1:-}" = init ]; then INIT_ONLY=1; shift; fi
 
@@ -345,6 +374,16 @@ if [ -n "$PROFILE_FILE" ]; then
   fi
 fi
 
+# Port to publish: flag, else env, else config. Always bound to 127.0.0.1.
+PUBLISH_PORT=""
+PUBLISH_ARGS=()
+publish="${PUBLISH_FLAG:-${CLAUDE_BOX_PUBLISH:-$(cfg publish)}}"
+if [ -n "$publish" ]; then
+  publish_spec "$publish"
+  PUBLISH_ARGS=(--publish "127.0.0.1:$PUBLISH_PORT:$PUBLISH_PORT")
+  note "publishing 127.0.0.1:$PUBLISH_PORT (loopback only)"
+fi
+
 case "$(cfg user)" in
   ""|root) ;;
   *) die "user '$(cfg user)' is not supported yet; use \"root\"." ;;
@@ -380,6 +419,7 @@ if [ -t 0 ] && [ -t 1 ]; then TTY_ARGS=(-it); fi
 rc=0
 container run --rm ${TTY_ARGS[@]+"${TTY_ARGS[@]}"} \
   -m "${MEM:-4G}" -c "${CPUS:-2}" \
+  ${PUBLISH_ARGS[@]+"${PUBLISH_ARGS[@]}"} \
   -v "$BOX_STATE_DIR:/root/.claude" \
   "${RO_ARGS[@]}" \
   ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \

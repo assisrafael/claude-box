@@ -2,6 +2,7 @@
   "workspace": "~/ai-workspace",
   "user": "root",
   "entrypoint": ["claude"],
+  "publish": null,
   "security": {
     "permissions": {
       "defaultMode": "auto",
