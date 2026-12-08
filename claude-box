@@ -9,6 +9,8 @@
 #   ./claude-box --publish PORT … publish PORT on 127.0.0.1 only (also `publish` in the
 #                                config, or CLAUDE_BOX_PUBLISH); works with run and bg
 #   ./claude-box stop            stop the container daemon
+#   ./claude-box install [dir]   link claude-box and claude-box-update into dir (default
+#                                ~/.local/bin); uninstall [dir] removes only those links
 #
 # Config lives on the host in $CFG_DIR, which is never mounted writable, so a
 # session can't loosen its own settings. The box works only under the box-only
@@ -19,7 +21,16 @@ set -euo pipefail
 
 IMAGE="claude-box:latest"
 CONTAINER_WS="/root/workspace"   # /workspace is a symlink to it in the image
-SETUP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# Resolve the script's own symlinks (no `readlink -f`: macOS lacks it) so the
+# support files are found next to the real script, not next to a link.
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  link_dir="$(cd "$(dirname "$SELF")" && pwd -P)"
+  SELF="$(readlink "$SELF")"
+  case "$SELF" in /*) ;; *) SELF="$link_dir/$SELF" ;; esac
+done
+SETUP_DIR="$(cd "$(dirname "$SELF")" && pwd -P)"
+SELF="$SETUP_DIR/$(basename "$SELF")"
 CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-box"
 BOX_STATE_DIR="$HOME/Library/Application Support/claude-box"   # box's ~/.claude
 
@@ -311,9 +322,79 @@ add_auth_args() {
   return 0
 }
 
+# --- install / uninstall ------------------------------------------------------
+
+# link_target <name> → the file in this clone that the link <name> points to.
+link_target() {
+  case "$1" in
+    claude-box)        printf '%s\n' "$SELF" ;;
+    claude-box-update) printf '%s\n' "$SETUP_DIR/update-claude.sh" ;;
+  esac
+}
+
+# Same checks as a normal run, but reads the config only if it exists and
+# writes nothing: install/uninstall must not create files outside the bin dir.
+install_prepare() {
+  if [ -f "$CFG_DIR/defaults.json" ]; then
+    CONFIG="$(jq -e 'if type == "object" then . else error("not an object") end' "$CFG_DIR/defaults.json")" \
+      || die "$CFG_DIR/defaults.json is not a valid JSON object."
+  else
+    CONFIG='{}'
+  fi
+  set_workspace
+  if in_ws_root "$SETUP_DIR"; then
+    die "refusing to install from $SETUP_DIR: it is inside the box-only root ($WS_ROOT_HOST). Use a clone outside it and bring box changes over as commits."
+  fi
+  BIN_DIR="$(expand_tilde "${1:-$HOME/.local/bin}")"
+}
+
+install_links() {
+  local name dest want cur
+  install_prepare "$@"
+  mkdir -p "$BIN_DIR"
+  BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
+  for name in claude-box claude-box-update; do
+    dest="$BIN_DIR/$name"; want="$(link_target "$name")"
+    if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$want" ]; then
+      note "$dest already links to $want"
+      continue
+    fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      [ -t 0 ] || die "$dest exists and is not a link to this clone; remove it first."
+      ask "replace existing $dest?" n
+      case "$REPLY_VAL" in y|Y|yes) rm -f "$dest" ;; *) die "kept the existing $dest." ;; esac
+    fi
+    ln -s "$want" "$dest"
+    note "linked $dest -> $want"
+  done
+  case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) note "$BIN_DIR is not on your PATH. Add this to your shell profile: export PATH=\"$BIN_DIR:\$PATH\"" ;;
+  esac
+}
+
+uninstall_links() {
+  local name dest
+  install_prepare "$@"
+  for name in claude-box claude-box-update; do
+    dest="$BIN_DIR/$name"
+    if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$(link_target "$name")" ]; then
+      rm -f "$dest"
+      note "removed $dest"
+    elif [ -e "$dest" ] || [ -L "$dest" ]; then
+      note "left $dest alone: it does not link to this clone."
+    fi
+  done
+}
+
 # --- Main ---------------------------------------------------------------------
 
 command -v jq >/dev/null || die "jq is required."
+case "${1:-}" in
+  install)   shift; install_links "$@"; exit 0 ;;
+  uninstall) shift; uninstall_links "$@"; exit 0 ;;
+esac
+
 mkdir -p "$CFG_DIR/folders" "$BOX_STATE_DIR"
 CFG_REAL="$(cd "$CFG_DIR" && pwd -P)"
 BOX_STATE_DIR="$(cd "$BOX_STATE_DIR" && pwd -P)"

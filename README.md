@@ -30,7 +30,17 @@ Requires macOS 26 + Apple Silicon, the `container` CLI, `jq`, and Rosetta
 ./claude-box --publish PORT …  # publish PORT on 127.0.0.1 only (run and bg)
 ./claude-box bg [dir] <cmd>   # run <cmd> in the box in the background, no terminal needed
 ./claude-box stop             # stop the container daemon
+./claude-box install [dir]    # link claude-box and claude-box-update into dir (default ~/.local/bin)
+./claude-box uninstall [dir]  # remove those links (only ones pointing to this clone)
 ```
+
+`install` lets you run `claude-box` from any folder. It symlinks `claude-box` and
+`claude-box-update` into `dir` (default `~/.local/bin`); the script finds its
+support files next to the real file, not the link. It refuses a clone inside the
+box-only root, warns when `dir` is not on your `PATH` (and what to add), leaves a
+link that already points here alone, and asks before replacing any other file.
+`uninstall` removes only links that point to this clone. Nothing is written
+outside `dir`.
 
 `bg` runs the same command detached, with no terminal, and appends its output to
 `~/.config/claude-box/logs/<folder>.log` (host-only, never mounted). Use it for
@@ -39,7 +49,7 @@ long jobs such as a task dispatcher:
 The box gets a terminal (`-it`) only when you have one.
 
 `dir` must be inside the workspace root. To target a directory literally named
-`build`, `init` or `stop`, write `./build` etc.
+`build`, `init`, `install` or `stop`, write `./build` etc.
 
 Host environment variables are **not** passed in. The runner forwards only the
 box's `GH_TOKEN`, your git name/email, and `CLAUDE_BOX_SKIP_UPDATE`.
