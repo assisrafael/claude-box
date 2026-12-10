@@ -26,6 +26,30 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
 # container start instead.
 RUN gh extension install github/gh-stack
 
+# --- Rust toolchain (pinned stable) with rustfmt + clippy --------------------
+# Installed via rustup's official installer, minimal profile plus the two
+# components, so Rust PRs can run `cargo fmt --check` and `cargo clippy`. The
+# version is pinned (bump RUST_VERSION and rebuild to upgrade). gcc + libc6-dev
+# give cargo the `cc` linker it needs to build. rustup-init is fetched per
+# architecture and removed after use.
+ARG RUST_VERSION=1.91.1
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo
+ENV PATH=$CARGO_HOME/bin:$PATH
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/* \
+ && case "$(dpkg --print-architecture)" in \
+      arm64) rust_target=aarch64-unknown-linux-gnu ;; \
+      amd64) rust_target=x86_64-unknown-linux-gnu ;; \
+      *) echo "unsupported architecture" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL "https://static.rust-lang.org/rustup/dist/$rust_target/rustup-init" -o /tmp/rustup-init \
+ && chmod +x /tmp/rustup-init \
+ && /tmp/rustup-init -y --no-modify-path --profile minimal \
+      --default-toolchain "$RUST_VERSION" -c rustfmt -c clippy \
+ && rm /tmp/rustup-init \
+ && rustc --version && cargo fmt --version && cargo clippy --version
+
 # --- Vite+ (VoidZero unified toolchain) manages the Node.js runtime ----------
 # Docker RUN steps don't source shell profiles, so put VP_HOME/bin (where the
 # `vp` binary + its node/npm/pnpm shims live) on PATH explicitly.
