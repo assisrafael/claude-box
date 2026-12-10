@@ -12,8 +12,8 @@ Requires macOS 26 + Apple Silicon, the `container` CLI, `jq`, and Rosetta
 - **`claude-box`**: the runner. Starts the daemon, writes the policy, mounts the
   workspace, wires credentials, launches `claude`.
 - **`Dockerfile`**: the image `claude-box:latest`: Debian, `git`, `gh` (+
-  `gh-stack`), `ripgrep`, `jq`, `python3`, `pre-commit`, Node and pnpm via Vite+,
-  Claude Code, and [git-config](#git-and-gh-settings).
+  `gh-stack`), `ripgrep`, `jq`, `python3`, `pre-commit`, Rust 1.91.1 (stable, pinned; `rustfmt` and `clippy`), Node and
+  pnpm via Vite+, Claude Code, and [git-config](#git-and-gh-settings).
 - **`entrypoint.sh`**: checks the policy mounts are read-only, sets the git
   identity, refreshes Claude Code, then execs the command.
 - **`update-claude.sh`**: the refresh, installed as `claude-box-update`.
